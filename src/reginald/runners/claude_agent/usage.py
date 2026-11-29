@@ -7,7 +7,8 @@ from contextlib import ExitStack, closing
 from typing import TYPE_CHECKING
 
 from ...core.observability import logger, record_histogram, span
-from ..conversation import Conversation, excerpt
+from ..conversation import BRAVE_WEB_SEARCH, Conversation, excerpt
+from ..tool_details import error_excerpt, result_details
 from ..tool_spans import ToolSpans
 
 if TYPE_CHECKING:
@@ -101,7 +102,7 @@ _FINISH_REASONS = {
 }
 
 
-def _message_parts(blocks, limit: int) -> list[dict]:
+def _message_parts(blocks, limit: int, tools: ToolSpans) -> list[dict]:
     from claude_agent_sdk import (
         ServerToolResultBlock, ServerToolUseBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock,
     )
@@ -113,9 +114,24 @@ def _message_parts(blocks, limit: int) -> list[dict]:
             if limit:
                 part["arguments"] = excerpt(block.input, limit)
             parts.append(part)
-        elif limit and isinstance(block, (ToolResultBlock, ServerToolResultBlock)):
-            parts.append({"type": "tool_call_response", "id": block.tool_use_id,
-                          "result": excerpt(block.content, limit)})
+        elif isinstance(block, (ToolResultBlock, ServerToolResultBlock)):
+            content = excerpt(block.content, limit) if limit else None
+            urls = []
+            if isinstance(block, ToolResultBlock):
+                name = tools.names_by_id.get(block.tool_use_id, "")
+                operation = name.rsplit("__", 1)[-1] if name.startswith("mcp__") else ""
+                if block.is_error and limit:
+                    content = error_excerpt(block.content, limit)
+                details = result_details(operation, block.content, limit, failed=bool(block.is_error))
+                if operation == BRAVE_WEB_SEARCH:
+                    urls = details.get("tool.result_urls", [])
+                tools.finish(block.tool_use_id, "failed" if block.is_error else "completed",
+                             result=content, details=details)
+            if limit:
+                part = {"type": "tool_call_response", "id": block.tool_use_id, "result": content}
+                if urls:
+                    part["result_urls"] = urls
+                parts.append(part)
         elif limit and isinstance(block, TextBlock):
             parts.append({"type": "text", "content": block.text[:limit]})
         elif limit and isinstance(block, ThinkingBlock):
@@ -206,22 +222,23 @@ async def trace_model_calls(
         async for message in messages:
             if not isinstance(message, StreamEvent):
                 if isinstance(message, AssistantMessage) and not message.parent_tool_use_id:
-                    rendered = _message_parts(message.content, conversation.limit)
+                    rendered = _message_parts(message.content, conversation.limit, tools)
                     if not message.error:
                         if message.message_id == response_id and (usage is not None or response_id):
                             parts.assembled.extend(rendered)
                             parts.update_message()
                         else:
                             conversation.add("assistant", rendered)
-                elif isinstance(message, UserMessage) and conversation.limit and not message.parent_tool_use_id:
+                elif isinstance(message, UserMessage):
                     if isinstance(message.content, str):
                         user_parts = [conversation.text(message.content)]
                         # The runner already recorded the initial task prompt.
                         if len(conversation.messages) == 1 and conversation.messages[0]["parts"] == user_parts:
                             user_parts = []
                     else:
-                        user_parts = _message_parts(message.content, conversation.limit)
-                    conversation.add("user", user_parts)
+                        user_parts = _message_parts(message.content, conversation.limit, tools)
+                    if not message.parent_tool_use_id:
+                        conversation.add("user", user_parts)
                 if isinstance(message, ResultMessage):
                     active.close()
                     usage = None

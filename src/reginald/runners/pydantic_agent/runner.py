@@ -10,9 +10,9 @@ import asyncio
 from pathlib import Path
 
 from ...core.config import TaskConfig, ToolConfig
-from ...core.observability import configure_agent_instrumentation, logger
+from ...core.observability import agent_instrumentation, logger
 from ...domain.models import DoctorCheck
-from ..base import RunnerResult, check_sdk
+from ..base import RunnerResult, check_sdk, validate_tool_grants
 from .auth import check_pydantic_auth
 
 
@@ -42,7 +42,14 @@ class PydanticAgentRunner:
         usage = RunUsage()
 
         async def _run() -> str:
+            instrumentation = agent_instrumentation()
+            capture = None
+            if instrumentation:
+                from .instrumentation import CaptureToolCalls
+
+                capture = CaptureToolCalls(instrumentation)
             toolsets = []
+            catalogs = {}
             mcp_operations = task.mcp_operations
             if mcp_operations:
                 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
@@ -57,13 +64,40 @@ class PydanticAgentRunner:
                             command=cfg.command, args=cfg.args, env=cfg.resolved_env(),
                         )
                     server = MCPToolset(transport, id=name)
+                    catalogs[name] = server
                     if "*" not in operations:
                         server = server.filtered(lambda _ctx, tool, names=operations: tool.name in names)
                     toolsets.append(server.prefixed(name.replace("-", "_")))
 
-            agent = Agent(model=task.model, name=task.title, toolsets=toolsets)
-            configure_agent_instrumentation(agent)
+            model = task.model
+            capabilities = [capture] if capture else []
+            native = [name for name in task.tools if not name.startswith("mcp__")]
+            if native:
+                from pydantic import TypeAdapter
+                from pydantic_ai.capabilities import NativeTool
+                from pydantic_ai.models import infer_model
+
+                model = infer_model(task.model)
+                supported = {tool.kind: tool for tool in model.profile["supported_native_tools"]}
+                validate_tool_grants(task.model, native, supported)
+                for name in native:
+                    options = task.native_tool_options.get(name, {})
+                    if "kind" in options:
+                        raise ValueError(f"native_tool_options.{name}.kind is already set by the grant")
+                    tool = TypeAdapter(supported[name]).validate_python(options, extra="forbid")
+                    capabilities.append(NativeTool(tool))
+
+            agent = Agent(model=model, name=task.title, toolsets=toolsets, capabilities=capabilities)
+            agent.instrument = instrumentation
             async with agent:
+                for name, server in catalogs.items():
+                    prefix = f"mcp__{name}__"
+                    advertised = [tool.name for tool in await server.list_tools()]
+                    validate_tool_grants(name, (prefix + op for op in mcp_operations[name]),
+                                         (prefix + op for op in advertised))
+                    if capture:
+                        tool_prefix = name.replace("-", "_")
+                        capture.operations.update({f"{tool_prefix}_{op}": op for op in advertised})
                 result = await agent.run(
                     prompt,
                     usage=usage,

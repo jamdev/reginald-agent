@@ -3,10 +3,15 @@
 import json
 import os
 import sys
+import time
+from queue import Empty, Queue
+from threading import Thread
 
 from pydantic import RootModel
 
+from ..base import validate_tool_grants
 from ..conversation import excerpt
+from ..tool_details import request_details, result_details
 from .auth import credential_home
 
 
@@ -29,6 +34,26 @@ def mcp_servers(operations, registry):
     return servers
 
 
+def validate_mcp_operations(client, thread, operations):
+    from openai_codex.generated.v2_all import ListMcpServerStatusResponse
+
+    for name, selected in operations.items():
+        params = {"threadId": thread, "serverName": name}
+        advertised = set()
+        while True:
+            page = client.request("mcpServerStatus/list", params, response_model=ListMcpServerStatusResponse)
+            for server in page.data:
+                if server.name == name:
+                    if server.tools_error:
+                        raise ValueError(f"Cannot discover MCP tools on {name}: {server.tools_error}")
+                    advertised.update(tool.name for tool in server.tools.values())
+            if not page.next_cursor:
+                break
+            params["cursor"] = page.next_cursor
+        prefix = f"mcp__{name}__"
+        validate_tool_grants(name, (prefix + op for op in selected), (prefix + op for op in advertised))
+
+
 # SDK fields exposed by each tool item. Take the excerpt in the worker so
 # command output and MCP payloads do not inflate the supervisor's event stream.
 _TOOL_FIELDS = {
@@ -43,9 +68,9 @@ _TOOL_FIELDS = {
 
 def relay(method, payload, limit: int = 0):
     if method == "turn/started":
-        emit("turn")
+        emit("turn", id=payload.turn.id)
     elif method == "thread/tokenUsage/updated":
-        emit("usage", total=payload.token_usage.total.model_dump())
+        emit("usage", total=payload.token_usage.total.model_dump(), last=payload.token_usage.last.model_dump())
     elif method in ("item/started", "item/completed"):
         item = payload.item.root
         if item.type == "agentMessage":
@@ -58,22 +83,76 @@ def relay(method, payload, limit: int = 0):
         elif item.type in _TOOL_FIELDS:
             name = f"mcp__{item.server}__{item.tool}" if item.type == "mcpToolCall" else item.type
             status = getattr(item, "status", None)
+            status = getattr(status, "value", status)
+            completed = method == "item/completed"
             fields = {}
-            if limit and method == "item/completed":
-                args_key, result_key = _TOOL_FIELDS[item.type]
-                arguments = getattr(item, args_key, None)
-                result = getattr(item, result_key) if result_key else None
-                if result is None:
-                    result = getattr(item, "error", None)
-                for key, value in (("arguments", arguments), ("result", result)):
-                    if value is not None:
-                        fields[key] = excerpt(value, limit)
-            emit(method, id=item.id, name=name, status=getattr(status, "value", status), **fields)
+            details = {}
+            args_key, result_key = _TOOL_FIELDS[item.type]
+            arguments = getattr(item, args_key, None)
+            if item.type == "webSearch" and (action := getattr(item, "action", None)):
+                details["tool.action"] = action.root.type
+                arguments = action.model_dump(exclude_none=True)
+                if item.query:
+                    arguments.setdefault("query", item.query)
+            if limit and arguments is not None:
+                fields["arguments"] = excerpt(arguments, limit)
+            if item.type == "mcpToolCall":
+                details.update(request_details(item.tool, arguments, limit))
+            if completed:
+                status = status or "completed"
+                result = getattr(item, result_key, None) if result_key else None
+                if item.type == "mcpToolCall":
+                    if result is None:
+                        error = getattr(item, "error", None)
+                        result = getattr(error, "message", error)
+                    else:
+                        structured = getattr(result, "structured_content", None)
+                        result = structured if structured is not None else getattr(result, "content", result)
+                    details.update(result_details(item.tool, result, limit, failed=status == "failed"))
+                    if isinstance(result, list) and len(result) == 1:
+                        block = result[0]
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            result = block.get("text")
+                if item.type == "commandExecution" and (code := getattr(item, "exit_code", None)) is not None:
+                    details["process.exit.code"] = code
+                if limit and result is not None:
+                    fields["result"] = excerpt(result, limit)
+            emit(method, id=item.id, name=name, status=status, details=details, **fields)
     elif method == "turn/completed":
         turn = payload.turn
         if turn.status.value != "completed":
             raise RuntimeError(turn.error.message if turn.error else f"Codex turn {turn.status.value}")
         emit("done")
+
+
+def relay_thread_usage(client, thread: str, deadline: float) -> None:
+    # The synchronous SDK has no request timeout. Leave time for worker cleanup.
+    timeout = min(2.0, deadline - time.monotonic() - 3.0)
+    if timeout <= 0:
+        return
+    replies = Queue(maxsize=1)
+
+    def read():
+        try:
+            from openai_codex.generated.v2_all import GetAccountTokenUsageResponse
+
+            reply = client.request("account/usage/read", {"threadId": thread},
+                                   response_model=GetAccountTokenUsageResponse)
+            replies.put(reply.thread_usage)
+        except Exception:  # noqa: BLE001 — some runtimes and billing routes omit thread pricing
+            replies.put(None)
+
+    Thread(target=read, daemon=True).start()
+    try:
+        usage = replies.get(timeout=timeout)
+    except Empty:
+        return
+    if usage is not None and usage.thread_id == thread:
+        native = usage.native_usage_usd_micros
+        estimate = usage.estimated_usage_usd_micros
+        emit("billing", native_usd=None if native is None else native / 1_000_000,
+             estimated_usd=None if estimate is None else estimate / 1_000_000,
+             estimated_credits=usage.estimated_usage_credits_micros / 1_000_000)
 
 
 def execute(job):
@@ -87,7 +166,7 @@ def execute(job):
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     key = os.environ.pop("OPENAI_API_KEY", None)
     overrides = [
-        'model_provider="openai"', 'approval_policy="never"', 'web_search="disabled"',
+        'model_provider="openai"', 'approval_policy="never"', f'web_search={json.dumps(job["web_search"])}',
         'shell_environment_policy.inherit="none"',
         f'shell_environment_policy.set.PATH={json.dumps(os.environ.get("PATH", os.defpath))}',
         'features.plugins=false', 'features.hooks=false',
@@ -127,10 +206,13 @@ def execute(job):
             policy = {"type": "workspaceWrite", "writableRoots": [vault], "networkAccess": False,
                       "excludeSlashTmp": True, "excludeTmpdirEnvVar": True}
         thread = started.thread.id
+        validate_mcp_operations(client, thread, job["operations"])
         turn = client.turn_start(thread, job["prompt"], {"sandboxPolicy": policy}).turn.id
         try:
             while True:
                 event = client.next_turn_notification(turn)
+                if event.method == "turn/completed":
+                    relay_thread_usage(client, thread, job["deadline"])
                 relay(event.method, event.payload, job["capture_chars"])
                 if event.method == "turn/completed":
                     break
