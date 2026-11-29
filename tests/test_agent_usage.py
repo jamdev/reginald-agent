@@ -257,4 +257,8 @@ def test_pydantic_agent_exports_the_reported_usage(runs, telemetry, monkeypatch,
     assert summary.attributes["gen_ai.aggregated_usage.input_tokens"] == (41 if use_tools else 30)
     assert summary.attributes["gen_ai.aggregated_usage.cache_read.input_tokens"] == 10
     assert summary.attributes["gen_ai.aggregated_usage.cache_creation.input_tokens"] == 5
+    calls = completed_spans(spans, "chat test")
+    assert [call.attributes["gen_ai.response.model"] for call in calls] == ["test"] * len(calls)
+    assert [call.attributes["gen_ai.usage.output_tokens"] for call in calls] == ([3, 4] if use_tools else [4])
+    assert [call.attributes["operation.cost"] for call in calls] == ([0, 0.007] if use_tools else [0.007])
     assert len(completed_spans(spans, "invoke_agent Demo")) == 1

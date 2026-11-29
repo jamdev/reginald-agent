@@ -3,6 +3,9 @@
 import json
 import os
 import sys
+import time
+from queue import Empty, Queue
+from threading import Thread
 
 from pydantic import RootModel
 
@@ -67,7 +70,7 @@ def relay(method, payload, limit: int = 0):
     if method == "turn/started":
         emit("turn", id=payload.turn.id)
     elif method == "thread/tokenUsage/updated":
-        emit("usage", total=payload.token_usage.total.model_dump())
+        emit("usage", total=payload.token_usage.total.model_dump(), last=payload.token_usage.last.model_dump())
     elif method in ("item/started", "item/completed"):
         item = payload.item.root
         if item.type == "agentMessage":
@@ -120,6 +123,36 @@ def relay(method, payload, limit: int = 0):
         if turn.status.value != "completed":
             raise RuntimeError(turn.error.message if turn.error else f"Codex turn {turn.status.value}")
         emit("done")
+
+
+def relay_thread_usage(client, thread: str, deadline: float) -> None:
+    # The synchronous SDK has no request timeout. Leave time for worker cleanup.
+    timeout = min(2.0, deadline - time.monotonic() - 3.0)
+    if timeout <= 0:
+        return
+    replies = Queue(maxsize=1)
+
+    def read():
+        try:
+            from openai_codex.generated.v2_all import GetAccountTokenUsageResponse
+
+            reply = client.request("account/usage/read", {"threadId": thread},
+                                   response_model=GetAccountTokenUsageResponse)
+            replies.put(reply.thread_usage)
+        except Exception:  # noqa: BLE001 — some runtimes and billing routes omit thread pricing
+            replies.put(None)
+
+    Thread(target=read, daemon=True).start()
+    try:
+        usage = replies.get(timeout=timeout)
+    except Empty:
+        return
+    if usage is not None and usage.thread_id == thread:
+        native = usage.native_usage_usd_micros
+        estimate = usage.estimated_usage_usd_micros
+        emit("billing", native_usd=None if native is None else native / 1_000_000,
+             estimated_usd=None if estimate is None else estimate / 1_000_000,
+             estimated_credits=usage.estimated_usage_credits_micros / 1_000_000)
 
 
 def execute(job):
@@ -178,6 +211,8 @@ def execute(job):
         try:
             while True:
                 event = client.next_turn_notification(turn)
+                if event.method == "turn/completed":
+                    relay_thread_usage(client, thread, job["deadline"])
                 relay(event.method, event.payload, job["capture_chars"])
                 if event.method == "turn/completed":
                     break

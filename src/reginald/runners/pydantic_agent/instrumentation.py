@@ -25,6 +25,17 @@ class ConversationInstrumentation(InstrumentationSettings):
         self.limit = limit
         self.urls_by_call: dict[str, list[str]] = {}
 
+    def handle_messages(self, input_messages, response, span, parameters=None, *, message_json_cache=None):
+        super().handle_messages(input_messages, response, span, parameters, message_json_cache=message_json_cache)
+        # The SDK subsequently sets operation.cost when its price table matches.
+        if response.usage.cost is not None:
+            span.set_attribute("operation.cost", float(response.usage.cost))
+
+    def record_metrics(self, response, price_calculation, attributes, time_to_first_chunk=None):
+        super().record_metrics(response, price_calculation, attributes, time_to_first_chunk)
+        if price_calculation is None and response.usage.cost is not None:
+            self.cost_histogram.record(float(response.usage.cost), attributes)
+
     def system_instructions_attributes(self, instructions):
         if self.limit and instructions:
             parts = [{"type": "text", "content": instructions[:self.limit]}]

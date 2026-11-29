@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sys
+import time
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
 from pathlib import Path
@@ -15,7 +16,7 @@ from ...domain.models import DoctorCheck
 from ..base import RunnerResult, check_sdk
 from ..conversation import BRAVE_WEB_SEARCH, Conversation
 from ..tool_spans import ToolSpans
-from .usage import update_usage
+from .usage import record_thread_usage, update_usage
 
 
 @contextmanager
@@ -29,7 +30,7 @@ def _turn_span(event, model, calls, conversation, result):
             if conversation.limit:
                 turn.set_attribute("gen_ai.input.messages", conversation.messages[:1])
         try:
-            yield
+            yield turn
         except Exception as exc:
             if turn is not None:
                 turn.set_attribute("error.message", str(exc) or type(exc).__name__)
@@ -42,6 +43,17 @@ def _turn_span(event, model, calls, conversation, result):
                     turn.set_attribute("gen_ai.output.messages", [
                         {"role": "assistant", "parts": [conversation.text(result.output)]},
                     ])
+
+
+def _record_tool_request(conversation, pending, event):
+    call_id = event["id"]
+    part = pending.get(call_id)
+    if part is None:
+        part = {"type": "tool_call", "id": call_id, "name": event["name"]}
+        conversation.add("assistant", [part])
+        pending[call_id] = part
+    if "arguments" in event:
+        part["arguments"] = event["arguments"]
 
 
 class CodexAgentRunner:
@@ -64,7 +76,7 @@ class CodexAgentRunner:
                 name for name in task.tools if name.startswith("mcp__") and not name.endswith("__*")
             )
             try:
-                asyncio.run(self._run(task_name, task, prompt, vault_path, tools, result, calls, conversation))
+                asyncio.run(self._run(task_name, task, prompt, vault_path, tools, result, calls, conversation, agent))
             except Exception as exc:  # noqa: BLE001 — runner boundary
                 result.ok = False
                 result.error = str(exc) or type(exc).__name__
@@ -76,11 +88,11 @@ class CodexAgentRunner:
             set_run_usage(agent, result)
         return result
 
-    async def _run(self, task_name, task, prompt, vault_path, tools, result, calls, conversation):
+    async def _run(self, task_name, task, prompt, vault_path, tools, result, calls, conversation, agent):
         operations = task.mcp_operations
         job = {
             "vault": str(vault_path.resolve()), "prompt": prompt, "model": task.model,
-            "capture_chars": conversation.limit,
+            "capture_chars": conversation.limit, "deadline": time.monotonic() + task.timeout_seconds,
             "write": "CodexWorkspaceWrite" in task.tools,
             "web_search": "live" if "web_search" in task.tools else "disabled",
             "operations": {k: sorted(v) for k, v in operations.items()},
@@ -103,6 +115,8 @@ class CodexAgentRunner:
                 await process.stdin.drain()
                 process.stdin.close()
                 api_billing = False
+                pending_requests = {}
+                turn = None
                 with ExitStack() as turns:
                     async for line in process.stdout:
                         event = json.loads(line)
@@ -112,15 +126,19 @@ class CodexAgentRunner:
                             case "auth":
                                 api_billing = event["mode"] == "apiKey"
                             case "turn":
-                                turns.enter_context(_turn_span(event, task.model, calls, conversation, result))
+                                turn = turns.enter_context(_turn_span(event, task.model, calls, conversation, result))
                                 result.num_turns = 1
                                 result.tool_calling_turns = 0
                             case "usage":
-                                update_usage(result, event["total"], task.model, api_billing)
+                                update_usage(result, event, task.model, api_billing)
+                            case "billing":
+                                record_thread_usage(result, event, api_billing, agent, turn)
                             case "item/started":
                                 result.tool_calling_turns = 1
                                 calls.start(event["id"], event["name"], turn=1, arguments=event.get("arguments"),
                                             details=event.get("details"))
+                                if conversation.limit:
+                                    _record_tool_request(conversation, pending_requests, event)
                                 if self.log_turns:
                                     logger.info("[%s] Codex tool: %s", task_name, event["name"])
                             case "item/completed":
@@ -128,10 +146,8 @@ class CodexAgentRunner:
                                 calls.finish(event["id"], event["status"], arguments=event.get("arguments"),
                                              result=event.get("result"), details=details)
                                 if conversation.limit:
-                                    part = {"type": "tool_call", "id": event["id"], "name": event["name"]}
-                                    if "arguments" in event:
-                                        part["arguments"] = event["arguments"]
-                                    conversation.add("assistant", [part])
+                                    _record_tool_request(conversation, pending_requests, event)
+                                    pending_requests.pop(event["id"])
                                     if "result" in event:
                                         response = {"type": "tool_call_response", "id": event["id"],
                                                     "name": event["name"], "result": event["result"]}

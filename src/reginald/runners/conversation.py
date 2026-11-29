@@ -69,11 +69,10 @@ class Conversation:
     def finish(self, agent, output: str) -> None:
         if not self.limit or agent is None:
             return
-        agent.set_attribute("gen_ai.input.messages", self.messages[:1])
+        # Logfire prefers the model input/output fields over the full agent transcript.
         if output:
             part = self.text(output)
             final = {"role": "assistant", "parts": [part]}
-            agent.set_attribute("gen_ai.output.messages", [final])
             agent.set_attribute("final_result", part["content"])
             last = self.messages[-1]
             if last["role"] != "assistant" or part not in last["parts"]:

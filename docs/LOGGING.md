@@ -10,12 +10,13 @@ With Logfire enabled, Reginald traces tasks, email delivery and standalone comma
 | `run.agent` | The task, runner, run ID, model, agent outcome and available aggregate usage. Later commit and publish steps have their own outcomes. |
 | `invoke_agent` | The agent invocation, available tool definitions and the conversation used by the Agents view. |
 | `chat` under Claude or Pydantic AI | One model request or streamed response, with its input and output messages and the usage the runtime reported. Provider-hosted Pydantic AI tool calls and returns appear in the model messages when the provider supplies them. |
-| `codex.turn` under Codex | One SDK conversation turn, its ID, prompt and final response excerpts, and the cumulative usage for this single-turn job. Expand it for the tool executions. The SDK can perform several model requests within the turn. |
+| `codex.turn` under Codex | One SDK conversation turn, its ID, prompt and final response excerpts, and the cumulative usage for this single-turn job. Expand it for tool executions and individual model usage reports. |
+| `chat` under `codex.turn` | The model, input and output tokens, available cache and reasoning tokens, and API list-price estimate when the installed table covers the model. Codex emits these spans when usage arrives, so their duration does not measure model latency. |
 | `execute_tool` | The individual call, its ID, duration, arguments, result or error, and available tool-specific details. Parallel calls have separate entries. Claude subagent calls nest beneath their delegating tool while it is active. |
 
 ## Read the agent conversation
 
-In **Agents**, select a task, open **Runs**, choose a run and open its conversation. In **Live**, expand `run.agent` and select `invoke_agent`. Its `pydantic_ai.all_messages` attribute contains the conversation observed by the runner. Claude and Pydantic AI also attach message excerpts to individual `chat` spans. Codex exposes a conversation turn through the SDK. Open its `codex.turn` child for the prompt and final response, or open a tool beneath it for the intermediate work.
+In **Agents**, select a task, open **Runs**, choose a run and open its conversation. In **Live**, expand `run.agent` and select `invoke_agent`. Its `pydantic_ai.all_messages` attribute contains the conversation observed by the runner. Claude and Pydantic AI also attach message excerpts to individual `chat` spans. Codex exposes a conversation turn through the SDK. Open its `codex.turn` child for the prompt and final response, or open its `chat` and `execute_tool` children for individual calls.
 
 With Logfire enabled, all three runners capture the task prompt, assistant text, tool arguments, tool results and any reasoning text or summary the SDK makes visible. Claude's conversation covers the main agent. The production default is the first **100 characters per content field**, including punctuation in serialized tool data. The development template uses **1,000**. The limit applies to each complete field across all its streaming chunks. Tool names, IDs, outcomes, timing and usage are recorded separately.
 
@@ -74,7 +75,7 @@ Each delivery span includes the delivery and subscriber IDs, provider, event cou
 
 With Logfire enabled, open **Live** and expand the task’s `run.agent` span. All runners attach available aggregate token counts, turns and available cost to this span and feed the same `reginald.agent.*` metrics. Filter the metrics by `runner = pydantic_agent` for Pydantic AI tasks, including OpenRouter. For these tasks each model request counts as one turn. A tool call followed by a second model request counts as two turns. The USD figure is Pydantic AI’s estimate when pricing is available. OpenRouter’s billing records give the actual charge.
 
-Inside `invoke_agent`, Pydantic AI emits a `chat` span for each model request and an `execute_tool` span for each locally executed tool call, including MCP. Provider-hosted search runs inside the model request.
+Inside `invoke_agent`, Pydantic AI emits a `chat` span for each model request and an `execute_tool` span for each locally executed tool call, including MCP. Each `chat` identifies the model and its token usage. If the SDK cannot calculate a model price, Reginald records the cost supplied in the response usage when available, including an explicit zero. Provider-hosted search runs inside the model request.
 
 The Pydantic AI runner logs its start to the journal. Its per-call detail comes from these spans. The `logging.agent_turns` switch controls Claude’s per-turn summaries and Codex’s journal entries for individual tool calls.
 
@@ -109,6 +110,8 @@ WHERE service_name = 'reginald' AND span_name = 'run.agent' AND kind = 'span'
 ORDER BY start_timestamp DESC
 LIMIT 50
 ```
+
+For Codex, open `invoke_agent` or `codex.turn` to see the thread’s reported USD usage (`codex.usage.native_usd`), estimated USD or estimated credits when available. Codex can supply a thread price even for models missing from the installed price table. Each priced `chat` shows an API list-price estimate. ChatGPT plan usage is excluded from Reginald’s monthly USD budget. [Codex runner](RUNNERS.md#codex-agent)
 
 Claude's run cost comes from the SDK. Its per-model usage totals include subagents when the CLI supplies that breakdown. Individual Claude model spans cover streamed responses from the main agent. Their costs use the installed model prices and can differ from the whole-run estimate. A run that fails can still consume tokens and incur cost. If Claude stops before sending a final result, the turn count reflects the distinct main-agent responses Reginald observed. Individual model spans retain the usage received before the interruption. Reginald also saves reported run costs in its run history and includes them in the monthly budget calculation. Usage reporting works with `logging.agent_turns` off. Dry runs and tasks skipped for lack of work produce no agent measurements. [Claude SDK cost tracking](https://code.claude.com/docs/en/agent-sdk/cost-tracking)
 

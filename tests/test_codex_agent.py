@@ -76,7 +76,8 @@ def test_completed_run_reports_usage_and_tools(tmp_path, monkeypatch, caplog, mo
     events = [{"kind": "auth", "mode": mode}, {"kind": "turn"},
               {"kind": "item/started", "id": "1", "name": "commandExecution"},
               {"kind": "item/completed", "id": "1", "name": "commandExecution", "status": "completed"},
-              {"kind": "usage", "total": counts}, {"kind": "usage", "total": counts},
+              {"kind": "usage", "total": counts, "last": counts}, {"kind": "usage", "total": counts, "last": counts},
+              {"kind": "usage", "total": {k: 2 * v for k, v in counts.items()}, "last": counts},
               {"kind": "output", "text": "done"}, {"kind": "done"}]
     wire = "\n".join(json.dumps(event) for event in events)
     mock_worker(monkeypatch, f"import sys; sys.stdin.read(); print({wire!r})")
@@ -85,7 +86,7 @@ def test_completed_run_reports_usage_and_tools(tmp_path, monkeypatch, caplog, mo
     assert result.ok and result.output == "done"
     assert result.tool_calling_turns == 1
     assert result.num_turns == 1
-    assert result.token_usage == {"input_tokens": 30, "output_tokens": 7, "cache_read.input_tokens": 5}
+    assert result.token_usage == {"input_tokens": 60, "output_tokens": 14, "cache_read.input_tokens": 10}
     if mode == "chatgpt":
         assert result.cost_usd is None
     else:
@@ -94,7 +95,21 @@ def test_completed_run_reports_usage_and_tools(tmp_path, monkeypatch, caplog, mo
     assert "Codex tool: commandExecution" in caplog.text
     spans = {s.name: s for s in telemetry[1].get_finished_spans() if s.attributes.get("logfire.span_type") == "span"}
     turn = spans["codex.turn"]
-    assert turn.attributes["gen_ai.aggregated_usage.input_tokens"] == 30
+    assert turn.attributes["gen_ai.aggregated_usage.input_tokens"] == 60
+    generations = [s for s in telemetry[1].get_finished_spans()
+                   if s.name == "chat gpt-5.4" and s.attributes.get("logfire.span_type") == "span"]
+    assert len(generations) == 2
+    for call in generations:
+        assert call.parent.span_id == turn.context.span_id
+        assert call.attributes["gen_ai.request.model"] == call.attributes["gen_ai.response.model"] == "gpt-5.4"
+        assert call.attributes["gen_ai.operation.name"] == "chat"
+        assert call.attributes["gen_ai.usage.input_tokens"] == 30
+        assert call.attributes["gen_ai.usage.output_tokens"] == 7
+        assert call.attributes["gen_ai.usage.cache_read.input_tokens"] == 5
+        assert call.attributes["operation.cost"] > 0
+        assert call.attributes["codex.cost.source"] == "api_list_price"
+    if mode == "apiKey":
+        assert sum(c.attributes["operation.cost"] for c in generations) == pytest.approx(result.cost_usd)
     assert turn.attributes["error"] is False
     assert spans["execute_tool commandExecution"].parent.span_id == turn.context.span_id
 
@@ -143,6 +158,7 @@ for fields in (
     payload = SimpleNamespace(item=SimpleNamespace(root=SimpleNamespace(**fields)))
     if fields["type"] == "commandExecution":
         relay("item/started", payload, job["capture_chars"])
+        payload.item.root.command = None  # The terminal notification can omit the request.
     relay("item/completed", payload, job["capture_chars"])
 print('{"kind":"done"}')
 """)
@@ -156,6 +172,8 @@ print('{"kind":"done"}')
     attrs = dict(agent.attributes)
     assert "private reasoning" not in str(attrs) and "-secret" not in str(attrs)
     if limit:
+        # Logfire selects input/output before falling back to the full conversation.
+        assert "gen_ai.input.messages" not in attrs
         messages = json.loads(attrs["pydantic_ai.all_messages"])
         assert [p.get("content", p.get("arguments", p.get("result")))
                 for message in messages for p in message["parts"]] == ["task", "plan", "look", "echo", "file", "done"]
@@ -275,3 +293,42 @@ print('{"kind":"done"}')
         assert "Scrubbed" in tool["gen_ai.tool.call.result"]
     else:
         assert tool["gen_ai.tool.call.result"] == error[:35]
+
+
+@pytest.mark.parametrize(("mode", "native_usd", "estimate", "expected_cost"), [
+    ("apiKey", 7200, 9000, 0.0072), ("apiKey", None, 9000, 0.009),
+    ("chatgpt", None, 9000, None), ("chatgpt", 0, None, None),
+])
+def test_thread_cost_with_an_unpriced_model(tmp_path, monkeypatch, telemetry, mode, native_usd, estimate, expected_cost):
+    pytest.importorskip("openai_codex")
+    mock_worker(monkeypatch, f"""
+import json, sys
+from types import SimpleNamespace
+from reginald.runners.codex_agent.worker import relay_thread_usage
+from openai_codex.generated.v2_all import ThreadUsage, ThreadTokenUsageUpdatedNotification
+from reginald.runners.codex_agent.worker import relay
+job = json.load(sys.stdin)
+counts = dict(inputTokens=30, cachedInputTokens=20, outputTokens=8, reasoningOutputTokens=2, totalTokens=38)
+usage = ThreadTokenUsageUpdatedNotification(threadId='active', turnId='t', tokenUsage=dict(last=counts, total=counts))
+print(json.dumps(dict(kind='auth', mode={mode!r})))
+print(json.dumps(dict(kind='turn', id='t')))
+relay('thread/tokenUsage/updated', usage)
+class Client:
+    def request(self, method, params, response_model):
+        assert method == 'account/usage/read' and params == {{'threadId': 'active'}}
+        usage = ThreadUsage(threadId='active', groups=[], estimatedUsageCreditsMicros=1200000,
+                            nativeUsageUsdMicros={native_usd!r}, estimatedUsageUsdMicros={estimate!r})
+        return SimpleNamespace(thread_usage=usage)
+relay_thread_usage(Client(), 'active', job['deadline'])
+print(json.dumps(dict(kind='done')))
+""")
+    result = CodexAgentRunner().run("demo", task(model="unpriced-test-model"), "", tmp_path, {})
+    assert result.ok, result.error
+    assert result.cost_usd == expected_cost
+    spans = {s.name: s.attributes for s in telemetry[1].get_finished_spans()
+             if s.attributes.get("logfire.span_type") == "span"}
+    assert spans["chat unpriced-test-model"]["gen_ai.usage.reasoning.output_tokens"] == 2
+    for name in ("invoke_agent Demo", "codex.turn"):
+        attrs = spans[name]
+        assert attrs["codex.usage.estimated_credits"] == 1.2
+        assert attrs["gen_ai.usage.cost_usd"] == (estimate if native_usd is None else native_usd) / 1_000_000
