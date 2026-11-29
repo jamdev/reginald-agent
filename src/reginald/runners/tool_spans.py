@@ -1,21 +1,10 @@
 """Tool execution spans shared by the Claude and Codex SDK adapters."""
 
-import re
 from collections.abc import Iterable
 from contextlib import ExitStack
 from contextvars import copy_context
 
 from ..core.observability import span
-
-
-def set_tool_result(current, name: str, result: str, *, failed: bool) -> None:
-    """Export the bounded excerpt with normal Logfire scrubbing still enabled."""
-    current.set_attribute("gen_ai.tool.call.result", result)
-    if failed and name.startswith(("mcp__tavily__", "tavily_")):
-        # The Tavily adapter prefixes HTTP errors; the SDK may wrap the text in JSON.
-        match = re.search(r"\bTavily HTTP ([1-5][0-9]{2}):", result)
-        if match:
-            current.set_attribute("tool.http.status_code", int(match[1]))
 
 
 class ToolSpans:
@@ -33,15 +22,19 @@ class ToolSpans:
             definitions = [{"type": "function", "name": name} for name in sorted(self.names)]
             current.set_attribute("gen_ai.tool.definitions", definitions)
 
-    def start(self, call_id: str, name: str, *, turn: int, arguments: str | None = None) -> None:
+    def start(self, call_id: str, name: str, *, turn: int, arguments: str | None = None,
+              details: dict | None = None, parent_call_id: str | None = None) -> None:
         if call_id in self.names_by_id:
             return
         self.names_by_id[call_id] = name
         self.names.add(name)
-        context = self.parent.copy()
+        parent = self.active.get(parent_call_id)
+        context = (parent[0] if parent else self.parent).copy()
         stack = ExitStack()
         attributes = {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
-                      "gen_ai.tool.call.id": call_id, "turn": turn}
+                      "gen_ai.tool.call.id": call_id, "turn": turn, **(details or {})}
+        if parent_call_id:
+            attributes["tool.parent_call_id"] = parent_call_id
         if arguments is not None:
             attributes["gen_ai.tool.call.arguments"] = arguments
         scope = span(f"execute_tool {name}", log_when_disabled=False, **attributes)
@@ -49,7 +42,7 @@ class ToolSpans:
         self.active[call_id] = (context, stack, current)
 
     def finish(self, call_id: str, status: str | None, *, arguments: str | None = None,
-               result: str | None = None, result_urls: list[str] | None = None) -> None:
+               result: str | None = None, details: dict | None = None) -> None:
         active = self.active.pop(call_id, None)
         if active:
             context, stack, current = active
@@ -57,9 +50,12 @@ class ToolSpans:
                 if current is not None and arguments is not None:
                     current.set_attribute("gen_ai.tool.call.arguments", arguments)
                 if current is not None and result is not None:
-                    set_tool_result(current, self.names_by_id[call_id], result, failed=status == "failed")
-                if current is not None and result_urls:
-                    current.set_attribute("tool.result_urls", result_urls)
+                    current.set_attribute("gen_ai.tool.call.result", result)
+                    if status == "failed":
+                        current.set_attribute("error.message", result)
+                if current is not None and details:
+                    for key, value in details.items():
+                        current.set_attribute(key, value)
                 if current is not None and status:
                     current.set_attribute("tool.status", status)
                     if status in {"failed", "declined", "interrupted"}:
@@ -68,5 +64,5 @@ class ToolSpans:
                 context.run(stack.close)
 
     def close(self) -> None:
-        for call_id in list(self.active):
+        for call_id in reversed(list(self.active)):
             self.finish(call_id, "interrupted")

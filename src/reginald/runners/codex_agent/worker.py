@@ -7,7 +7,8 @@ import sys
 from pydantic import RootModel
 
 from ..base import validate_tool_grants
-from ..conversation import BRAVE_WEB_SEARCH, brave_result_urls, excerpt
+from ..conversation import excerpt
+from ..tool_details import request_details, result_details
 from .auth import credential_home
 
 
@@ -64,7 +65,7 @@ _TOOL_FIELDS = {
 
 def relay(method, payload, limit: int = 0):
     if method == "turn/started":
-        emit("turn")
+        emit("turn", id=payload.turn.id)
     elif method == "thread/tokenUsage/updated":
         emit("usage", total=payload.token_usage.total.model_dump())
     elif method in ("item/started", "item/completed"):
@@ -79,24 +80,41 @@ def relay(method, payload, limit: int = 0):
         elif item.type in _TOOL_FIELDS:
             name = f"mcp__{item.server}__{item.tool}" if item.type == "mcpToolCall" else item.type
             status = getattr(item, "status", None)
+            status = getattr(status, "value", status)
+            completed = method == "item/completed"
             fields = {}
+            details = {}
             args_key, result_key = _TOOL_FIELDS[item.type]
-            if limit and (arguments := getattr(item, args_key, None)) is not None:
+            arguments = getattr(item, args_key, None)
+            if item.type == "webSearch" and (action := getattr(item, "action", None)):
+                details["tool.action"] = action.root.type
+                arguments = action.model_dump(exclude_none=True)
+                if item.query:
+                    arguments.setdefault("query", item.query)
+            if limit and arguments is not None:
                 fields["arguments"] = excerpt(arguments, limit)
-            if limit and method == "item/completed":
-                result = getattr(item, result_key) if result_key else None
-                if item.type == "mcpToolCall" and item.tool == BRAVE_WEB_SEARCH and result is not None:
-                    fields["result_urls"] = brave_result_urls(result.content)
-                if result is None:
-                    error = getattr(item, "error", None)
-                    result = getattr(error, "message", error)
-                elif item.type == "mcpToolCall" and getattr(status, "value", status) == "failed":
-                    # MCP errors often arrive as successful transport replies with a text block.
-                    result = next((b["text"] for b in result.content
-                                   if isinstance(b, dict) and b.get("type") == "text" and b.get("text")), result)
-                if result is not None:
+            if item.type == "mcpToolCall":
+                details.update(request_details(item.tool, arguments, limit))
+            if completed:
+                status = status or "completed"
+                result = getattr(item, result_key, None) if result_key else None
+                if item.type == "mcpToolCall":
+                    if result is None:
+                        error = getattr(item, "error", None)
+                        result = getattr(error, "message", error)
+                    else:
+                        structured = getattr(result, "structured_content", None)
+                        result = structured if structured is not None else getattr(result, "content", result)
+                    details.update(result_details(item.tool, result, limit, failed=status == "failed"))
+                    if isinstance(result, list) and len(result) == 1:
+                        block = result[0]
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            result = block.get("text")
+                if item.type == "commandExecution" and (code := getattr(item, "exit_code", None)) is not None:
+                    details["process.exit.code"] = code
+                if limit and result is not None:
                     fields["result"] = excerpt(result, limit)
-            emit(method, id=item.id, name=name, status=getattr(status, "value", status), **fields)
+            emit(method, id=item.id, name=name, status=status, details=details, **fields)
     elif method == "turn/completed":
         turn = payload.turn
         if turn.status.value != "completed":

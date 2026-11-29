@@ -172,6 +172,11 @@ def test_pydantic_conversation(telemetry, monkeypatch, tmp_path, limit):
     spans = telemetry[1].get_finished_spans()
     attrs = str([dict(s.attributes) for s in spans])
     assert "OFF_LIMITS" not in attrs and "λ" * 7 not in attrs
+    local, = [s for s in spans if s.attributes.get("tool.status") == "completed"]
+    assert local.attributes["gen_ai.tool.name"] == "lookup"
+    if limit:
+        assert local.attributes["gen_ai.tool.call.arguments"] == '{"quer'
+        assert local.attributes["gen_ai.tool.call.result"] == TEXT[:limit]
     assert ("λ" * 6 in attrs) == bool(limit)
     assert ("reason" in json.dumps([s.attributes.get("pydantic_ai.all_messages") for s in spans])) == bool(limit)
 
@@ -216,7 +221,8 @@ def test_journal_mirror_limits_both_logfire_message_and_args(telemetry, monkeypa
     assert record.attributes["logfire.msg"] == "[demo] turn 1 text: " + TEXT[:limit]
 
 
-def test_failed_tavily_extract_on_claude_and_pydantic_spans(telemetry, monkeypatch, tmp_path):
+@pytest.mark.parametrize("limit", [100, 3, False])
+def test_failed_tavily_extract_on_claude_and_pydantic_spans(telemetry, monkeypatch, tmp_path, limit):
     claude = pytest.importorskip("claude_agent_sdk")
     pai = pytest.importorskip("pydantic_ai")
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
@@ -225,7 +231,7 @@ def test_failed_tavily_extract_on_claude_and_pydantic_spans(telemetry, monkeypat
     tool = "mcp__tavily__tavily_extract"
     args = {"urls": ["https://example.org"]}
     error = "Tavily HTTP 429: Try again later"
-    monkeypatch.setattr(observability, "_capture_chars", 100)
+    monkeypatch.setattr(observability, "_capture_chars", limit)
 
     async def query(prompt, options):
         yield claude.SystemMessage("init", {"tools": [tool]})
@@ -260,6 +266,123 @@ server.run()
              if s.attributes.get("tool.status") == "failed"]
     assert len(calls) == 2
     for call in calls:
-        assert json.loads(call["gen_ai.tool.call.arguments"]) == args
-        assert error in call["gen_ai.tool.call.result"]
+        if limit == 100:
+            assert json.loads(call["gen_ai.tool.call.arguments"]) == args
+            assert error in call["gen_ai.tool.call.result"]
+        elif not limit:
+            assert "gen_ai.tool.call.result" not in call
         assert call["tool.http.status_code"] == 429
+
+
+@pytest.mark.parametrize("runner_name", ["codex_agent", "claude-agent", "pydantic_agent"])
+@pytest.mark.parametrize("limit", [3, False])
+def test_tavily_partial_extract_details_on_child(telemetry, monkeypatch, tmp_path, runner_name, limit):
+    tool = "mcp__tavily__tavily_extract"
+    args = {"urls": BRAVE_URLS}
+    answer = {"results": [{"url": BRAVE_URLS[0], "raw_content": TEXT}],
+              "failed_results": [{"url": BRAVE_URLS[1], "error": "timeout"}], "usage": {"credits": 1}}
+    monkeypatch.setattr(observability, "_capture_chars", limit)
+    if runner_name == "claude-agent":
+        sdk = pytest.importorskip("claude_agent_sdk")
+
+        async def query(prompt, options):
+            yield sdk.SystemMessage("init", {"tools": [tool]})
+            yield sdk.AssistantMessage(model="demo", content=[sdk.ToolUseBlock("id", tool, args)])
+            blocks = [{"type": "text", "text": json.dumps(answer)}]
+            yield sdk.UserMessage(content=[sdk.ToolResultBlock("id", blocks)])
+            yield sdk.ResultMessage("success", 1, 1, False, 1, "s", result="done")
+
+        monkeypatch.setattr(sdk, "query", query)
+        runner = ClaudeAgentRunner()
+    elif runner_name == "pydantic_agent":
+        sdk = pytest.importorskip("pydantic_ai")
+        from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        def respond(messages, info):
+            part = ToolCallPart("tavily_tavily_extract", args) if len(messages) == 1 else TextPart("done")
+            return ModelResponse(parts=[part])
+
+        agent = sdk.Agent
+        monkeypatch.setattr(sdk, "Agent", lambda model, **kw: agent(FunctionModel(respond), **kw))
+        runner = PydanticAgentRunner()
+    else:
+        pytest.importorskip("openai_codex")
+        from test_codex_agent import mock_worker
+
+        from reginald.runners.codex_agent import CodexAgentRunner
+
+        mock_worker(monkeypatch, f"""
+import json, sys
+from types import SimpleNamespace
+from openai_codex.generated.v2_all import McpToolCallResult
+from reginald.runners.codex_agent.worker import relay
+limit = json.load(sys.stdin)["capture_chars"]
+print('{{"kind":"turn","id":"t"}}')
+item = SimpleNamespace(type="mcpToolCall", id="id", server="tavily", tool="tavily_extract",
+                       status="inProgress", arguments={args!r}, result=None)
+payload = SimpleNamespace(item=SimpleNamespace(root=item))
+relay("item/started", payload, limit)
+item.status = "completed"
+item.result = McpToolCallResult(content=[], structuredContent={answer!r})
+relay("item/completed", payload, limit)
+print('{{"kind":"done"}}')
+""")
+        runner = CodexAgentRunner()
+
+    server = f"""
+from mcp.server.fastmcp import FastMCP
+server = FastMCP("tavily")
+@server.tool()
+def tavily_extract(urls: list[str]) -> dict:
+    return {answer!r}
+server.run()
+"""
+    grants = ["CodexReadOnly", tool] if runner_name == "codex_agent" else [tool]
+    timeout = 10 if runner_name == "codex_agent" else None
+    task = TaskConfig(title="Demo", model="demo", runner=runner_name, tools=grants, timeout_seconds=timeout)
+    result = runner.run("demo", task, "", tmp_path, {"tavily": ToolConfig(command=sys.executable, args=["-c", server])})
+    assert result.ok, result.error
+    spans = [s for s in telemetry[1].get_finished_spans() if s.attributes.get("logfire.span_type") != "pending_span"]
+    child, = [s for s in spans if s.attributes.get("gen_ai.operation.name") == "execute_tool"]
+    attrs = child.attributes
+    assert attrs["tool.status"] == "completed"
+    assert attrs["tool.result_count"] == attrs["tool.failed_count"] == attrs["tavily.credits"] == 1
+    for key, expected in [("tool.request_urls", BRAVE_URLS), ("tool.result_urls", BRAVE_URLS[:1]),
+                          ("tool.failed_urls", BRAVE_URLS[1:]), ("tool.failure_reasons", ["tim"])]:
+        if limit:
+            value = attrs[key]
+            assert (json.loads(value) if isinstance(value, str) else list(value)) == expected
+        else:
+            assert key not in attrs
+    assert "OFF_LIMITS" not in str(attrs)
+    if not limit:
+        assert "gen_ai.tool.call.arguments" not in attrs and "gen_ai.tool.call.result" not in attrs
+    if runner_name == "codex_agent":
+        turn, = [s for s in spans if s.name == "codex.turn"]
+        agent, = [s for s in spans if s.name.startswith("invoke_agent")]
+        assert child.parent.span_id == turn.context.span_id and turn.parent.span_id == agent.context.span_id
+
+
+def test_claude_subagent_call_is_nested(telemetry, monkeypatch, tmp_path):
+    sdk = pytest.importorskip("claude_agent_sdk")
+
+    async def query(prompt, options):
+        yield sdk.AssistantMessage(model="demo", content=[sdk.ToolUseBlock("delegate", "Agent", {})])
+        yield sdk.AssistantMessage(model="demo", parent_tool_use_id="delegate",
+                                   content=[sdk.ToolUseBlock("read-1", "Read", {"file_path": "note.md"})])
+        yield sdk.UserMessage(parent_tool_use_id="delegate", content=[sdk.ToolResultBlock(
+            "read-1", [{"type": "text", "text": "file missing"}], True,
+        )])
+        yield sdk.UserMessage(content=[sdk.ToolResultBlock("delegate", "finished")])
+        yield sdk.ResultMessage("success", 1, 1, False, 1, "s", result="done")
+
+    monkeypatch.setattr(sdk, "query", query)
+    monkeypatch.setattr(observability, "_capture_chars", 20)
+    task = TaskConfig(title="Demo", model="demo", runner="claude-agent")
+    assert ClaudeAgentRunner().run("demo", task, "", tmp_path, {}).ok
+    spans = {s.name: s for s in telemetry[1].get_finished_spans() if s.attributes.get("logfire.span_type") == "span"}
+    read = spans["execute_tool Read"]
+    assert read.parent.span_id == spans["execute_tool Agent"].context.span_id
+    assert read.attributes["error.message"] == "file missing"
+    assert read.attributes["tool.parent_call_id"] == "delegate"

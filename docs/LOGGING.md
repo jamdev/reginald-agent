@@ -2,9 +2,20 @@
 
 With Logfire enabled, Reginald traces tasks, email delivery and standalone commands. The Claude and Codex runners also write tool summaries to the journal at `INFO` by default. For the written account of what a task checked, changed or flagged, open `Setup/Logs/Index.md` in the vault.
 
+## Where to look in a trace
+
+| Select this entry in Live | What belongs to it |
+| --- | --- |
+| `run.completed` | The final task outcome recorded in SQLite. A tool can fail and the task can still succeed if the agent recovers. |
+| `run.agent` | The task, runner, run ID, model, agent outcome and available aggregate usage. Later commit and publish steps have their own outcomes. |
+| `invoke_agent` | The agent invocation, available tool definitions and the conversation used by the Agents view. |
+| `chat` under Claude or Pydantic AI | One model request or streamed response, with its input and output messages and the usage the runtime reported. Provider-hosted Pydantic AI tool calls and returns appear in the model messages when the provider supplies them. |
+| `codex.turn` under Codex | One SDK conversation turn, its ID, prompt and final response excerpts, and the cumulative usage for this single-turn job. Expand it for the tool executions. The SDK can perform several model requests within the turn. |
+| `execute_tool` | The individual call, its ID, duration, arguments, result or error, and available tool-specific details. Parallel calls have separate entries. Claude subagent calls nest beneath their delegating tool while it is active. |
+
 ## Read the agent conversation
 
-In **Agents**, select a task, open **Runs**, choose a run and open its conversation. In **Live**, expand `run.agent` and select `invoke_agent`. Its `pydantic_ai.all_messages` attribute contains the conversation observed by the runner. Claude and Pydantic AI also attach message excerpts to individual `chat` spans. Codex exposes a conversation turn through the SDK, so its messages appear on the agent span.
+In **Agents**, select a task, open **Runs**, choose a run and open its conversation. In **Live**, expand `run.agent` and select `invoke_agent`. Its `pydantic_ai.all_messages` attribute contains the conversation observed by the runner. Claude and Pydantic AI also attach message excerpts to individual `chat` spans. Codex exposes a conversation turn through the SDK. Open its `codex.turn` child for the prompt and final response, or open a tool beneath it for the intermediate work.
 
 With Logfire enabled, all three runners capture the task prompt, assistant text, tool arguments, tool results and any reasoning text or summary the SDK makes visible. Claude's conversation covers the main agent. The production default is the first **100 characters per content field**, including punctuation in serialized tool data. The development template uses **1,000**. The limit applies to each complete field across all its streaming chunks. Tool names, IDs, outcomes, timing and usage are recorded separately.
 
@@ -20,15 +31,25 @@ To change production capture, run `sudoedit /opt/reginald/config/prod.yaml` and 
    service_name = 'reginald' AND attributes->>'gen_ai.operation.name' = 'execute_tool'
    ```
 
-For Claude and Codex tool calls and Pydantic AI MCP calls, select the individual `execute_tool` span to inspect **Request** and **Result**. Reginald records the SDK-supplied arguments in `gen_ai.tool.call.arguments` and the returned content or error in `gen_ai.tool.call.result`. Each field uses the configured `logfire.capture_chars` limit. For example, a Codex Tavily Extract call can show the requested URLs in Request and the provider error in Result. Logfire may redact sensitive-looking text, including “Unauthorized”. When a captured Tavily error includes its HTTP status prefix, the numeric code also appears in `tool.http.status_code`. A missing SDK result, an interrupted call or disabled content capture can leave a field empty. For traces from before this change, look up the call ID on the parent agent’s conversation.
+For Claude and Codex tool calls and Pydantic AI local and MCP tool executions, select the individual `execute_tool` span to inspect **Request** and **Result**. Reginald records the SDK-supplied arguments in `gen_ai.tool.call.arguments` and the returned content or error in `gen_ai.tool.call.result`. Each field uses the configured `logfire.capture_chars` limit. For example, a Codex Tavily Extract call can show the requested URLs in Request and the provider error in Result. Logfire may redact sensitive-looking text, including “Unauthorized”. When the Tavily adapter reports an HTTP error, `tool.http.status_code` records the numeric code even with a three-character excerpt or content capture switched off. A failed call carries the available bounded error text in `error.message` when capture is enabled. Codex command spans also carry `process.exit.code` when the SDK provides it. A missing SDK result, an interrupted call or disabled content capture can leave a field empty. For traces from before this change, look up the call ID on the parent agent’s conversation.
 
 Tool execution spans are available with `logging.agent_turns` switched off. On a Claude `chat` span, `gen_ai.output.messages` identifies the tools requested together in that response. For example, a parallel `Read` and `Grep` produce two tool spans and count as one tool-calling turn. [Logfire Agents view](https://pydantic.dev/docs/logfire/observe/agents/) · [Agent run distributions](https://pydantic.dev/docs/logfire/observe/llms/#agent-run-distributions)
 
-For Claude, Codex and Pydantic AI tasks using Brave Search, this **Live** filter finds calls that returned URLs. Select a call and expand **Attributes → `tool.result_urls`** to see each complete result URL, including its query string and fragment. The agent conversation also carries the list under `result_urls` on the matching tool response. Claude’s conversation includes main-agent calls. Any positive `logfire.capture_chars` enables full result URLs alongside the bounded text excerpt. Setting it to `false` omits both. Earlier traces retain their original excerpts.
+For Claude, Codex and Pydantic AI tasks using Brave Search or Tavily Search, Extract, Crawl and Map, this **Live** filter finds calls that returned URLs. Select a call and expand **Attributes → `tool.result_urls`** to see each complete result URL, including its query string and fragment. For Brave, the agent conversation also carries the list under `result_urls` on the matching tool response. Claude’s conversation includes main-agent calls. Any positive `logfire.capture_chars` enables full result URLs alongside the bounded text excerpt. Setting it to `false` omits both. Earlier traces retain their original excerpts.
 
 ```sql
 attributes->>'gen_ai.operation.name' = 'execute_tool'
 AND attributes->'tool.result_urls' IS NOT NULL
+```
+
+For Tavily Extract, Map and Crawl, `tool.request_urls` identifies the requested pages or starting URL. The completed tool span carries `tool.result_count` and `tool.failed_count` when Tavily returns those lists, including empty lists. When content capture is enabled, `tool.failed_urls` lists the complete failed URLs and `tool.failure_reasons` gives the corresponding bounded provider messages when available. A single successful API call can contain both retrieved pages and failed pages. The span also records `tavily.credits` when the response includes usage. Counts, reported credits and HTTP codes remain available with content capture off. [Tavily Extract response](https://docs.tavily.com/documentation/api-reference/endpoint/extract)
+
+To find failed calls, interrupted calls and completed requests with individual page failures across runners, paste this filter into **Live**.
+
+```sql
+attributes->>'gen_ai.operation.name' = 'execute_tool'
+AND (attributes->>'tool.status' IN ('failed', 'declined', 'interrupted')
+     OR (attributes->>'tool.failed_count')::bigint > 0)
 ```
 
 ## Trace standalone commands and email
@@ -53,7 +74,7 @@ Each delivery span includes the delivery and subscriber IDs, provider, event cou
 
 With Logfire enabled, open **Live** and expand the task’s `run.agent` span. All runners attach available aggregate token counts, turns and available cost to this span and feed the same `reginald.agent.*` metrics. Filter the metrics by `runner = pydantic_agent` for Pydantic AI tasks, including OpenRouter. For these tasks each model request counts as one turn. A tool call followed by a second model request counts as two turns. The USD figure is Pydantic AI’s estimate when pricing is available. OpenRouter’s billing records give the actual charge.
 
-Inside `invoke_agent`, Pydantic AI emits a `chat` span for each model request and an `execute_tool` span for each tool execution.
+Inside `invoke_agent`, Pydantic AI emits a `chat` span for each model request and an `execute_tool` span for each locally executed tool call, including MCP. Provider-hosted search runs inside the model request.
 
 The Pydantic AI runner logs its start to the journal. Its per-call detail comes from these spans. The `logging.agent_turns` switch controls Claude’s per-turn summaries and Codex’s journal entries for individual tool calls.
 

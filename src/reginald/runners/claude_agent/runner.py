@@ -23,6 +23,7 @@ from ...core.observability import agent_span, capture_chars, logger, set_run_usa
 from ...domain.models import DoctorCheck
 from ..base import RunnerResult, check_sdk, validate_tool_grants
 from ..conversation import Conversation, excerpt
+from ..tool_details import request_details
 from ..tool_spans import ToolSpans
 from .auth import API_KEY_VAR, OAUTH_TOKEN_VAR, check_claude_auth, effective_credential
 from .usage import result_usage, trace_model_calls
@@ -238,7 +239,9 @@ class ClaudeAgentRunner:
                                 tool_turns.add(turn)
                             if agent is not None:
                                 arguments = excerpt(block.input, conversation.limit) if conversation.limit else None
-                                calls.start(block.id, block.name, turn=turn, arguments=arguments)
+                                details = request_details(block.name.rsplit("__", 1)[-1], block.input, conversation.limit)
+                                calls.start(block.id, block.name, turn=turn, arguments=arguments, details=details,
+                                            parent_call_id=message.parent_tool_use_id)
                             if self._log_turns:
                                 logger.info(
                                     "[%s] turn %d (%.0fs): %s %s", task_name, turn, elapsed,

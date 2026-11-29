@@ -97,6 +97,6 @@ On Ubuntu, also [verify the Codex sandbox](INSTALL.md#verify-the-codex-sandbox) 
 
 ### Inspect a run
 
-In Logfire Live, expand `run.agent` and `invoke_agent` for the task. Command executions, file changes and MCP calls emit `execute_tool` spans. The journal logs tool names when `logging.agent_turns` is enabled. Codex reports cumulative usage within its single turn. Reginald records input, cached input, output, and cache creation when reported. Cached input is already included in input tokens. The turn count is the number of Codex conversation turns started, so several tool executions in that turn count as one tool-calling turn.
+In Logfire Live, expand `run.agent` and `invoke_agent` for the task. Expand the `codex.turn` entry for command, file-change, native search and MCP `execute_tool` spans. Each command records its reported exit code. Each tool carries its own request and result excerpts when available. The journal logs tool names when `logging.agent_turns` is enabled. Codex reports cumulative usage within its single turn. Reginald records input, cached input, output, and cache creation when reported. Cached input is already included in input tokens. The turn count is the number of Codex conversation turns started, so several tool executions in that turn count as one tool-calling turn.
 
 With API-key billing, Reginald estimates USD using the installed model price table when it has a price. ChatGPT plan usage and unknown API prices leave the USD field empty. Reginald's monthly USD limit only accounts for recorded costs.

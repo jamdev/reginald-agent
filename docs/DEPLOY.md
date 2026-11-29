@@ -86,7 +86,7 @@ On upgrading to conversation capture, hosts with Logfire enabled start exporting
 
 On the next real run, task grants are checked against the selected runner and its connected MCP servers. Correct any stale grant named in a startup error. Existing Codex tasks can opt into live native search by adding `web_search` alongside their sandbox grant. [Tool grants and search examples](TOOLS.md)
 
-After updating, all three runners export complete Brave Search result URLs to Logfire when conversation capture is enabled. The existing `capture_chars: false` setting keeps these URLs out of telemetry. [View search result URLs](LOGGING.md#find-individual-tool-calls-in-logfire)
+After updating, all three runners put complete Brave Search result URLs and Tavily request, result and failed URLs on the individual Logfire tool entry when conversation capture is enabled. With `capture_chars: false`, source URL attributes are omitted and reported Tavily HTTP codes, counts and credits are still available. [View search result URLs](LOGGING.md#find-individual-tool-calls-in-logfire)
 
 The updater installs the locked dependencies, backs up and migrates the database, refreshes the wrapper and units, restarts active timers and runs `doctor`. Check the release row for the version and tag you intended. Review any `Changed template` lines and apply the relevant settings to your host's YAML files. New timers need to be enabled individually. [Configuration](USAGE.md#configuration) · [Enabling timers](TIMERS.md#enabling)
 

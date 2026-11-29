@@ -71,7 +71,7 @@ def mock_worker(monkeypatch, code):
 
 
 @pytest.mark.parametrize("mode", ["apiKey", "chatgpt"])
-def test_completed_run_reports_usage_and_tools(tmp_path, monkeypatch, caplog, mode):
+def test_completed_run_reports_usage_and_tools(tmp_path, monkeypatch, caplog, mode, telemetry):
     counts = {"input_tokens": 30, "output_tokens": 7, "cached_input_tokens": 5}
     events = [{"kind": "auth", "mode": mode}, {"kind": "turn"},
               {"kind": "item/started", "id": "1", "name": "commandExecution"},
@@ -92,12 +92,19 @@ def test_completed_run_reports_usage_and_tools(tmp_path, monkeypatch, caplog, mo
         pytest.importorskip("genai_prices")
         assert result.cost_usd > 0
     assert "Codex tool: commandExecution" in caplog.text
+    spans = {s.name: s for s in telemetry[1].get_finished_spans() if s.attributes.get("logfire.span_type") == "span"}
+    turn = spans["codex.turn"]
+    assert turn.attributes["gen_ai.aggregated_usage.input_tokens"] == 30
+    assert turn.attributes["error"] is False
+    assert spans["execute_tool commandExecution"].parent.span_id == turn.context.span_id
 
 
-def test_codex_worker_failure_preserves_usage(tmp_path, monkeypatch):
+def test_codex_worker_failure_preserves_usage(tmp_path, monkeypatch, telemetry):
     mock_worker(monkeypatch, """
 import sys
 sys.stdin.read()
+print('{"kind":"turn","id":"t"}')
+print('{"kind":"item/started","name":"webSearch","id":"pending"}')
 print('{"kind":"usage","total":{"input_tokens":14,"output_tokens":3,"cached_input_tokens":0}}')
 print('{"kind":"failed","error":"account rate limit"}')
 sys.exit(1)
@@ -105,6 +112,9 @@ sys.exit(1)
     result = CodexAgentRunner().run("demo", task(), "hello", tmp_path, {})
     assert not result.ok and result.error == "account rate limit"
     assert result.token_usage["input_tokens"] == 14
+    spans = {s.name: s for s in telemetry[1].get_finished_spans() if s.attributes.get("logfire.span_type") == "span"}
+    assert spans["codex.turn"].attributes["error.message"] == "account rate limit"
+    assert spans["execute_tool webSearch"].attributes["tool.status"] == "interrupted"
 
 
 def test_abrupt_exit_cannot_report_success(tmp_path, monkeypatch):
@@ -127,7 +137,7 @@ assert job["prompt"] == "task-secret"
 for fields in (
     dict(type="reasoning", summary=["plan-secret"], content=["private reasoning"]),
     dict(type="agentMessage", phase=SimpleNamespace(value="commentary"), text="look-secret"),
-    dict(type="commandExecution", id="id", command="echo secret", aggregated_output="file-secret", status="completed"),
+    dict(type="commandExecution", id="id", command="echo secret", aggregated_output="file-secret", status="failed", exit_code=2),
     dict(type="agentMessage", phase=SimpleNamespace(value="final_answer"), text="done-secret"),
 ):
     payload = SimpleNamespace(item=SimpleNamespace(root=SimpleNamespace(**fields)))
@@ -140,6 +150,9 @@ print('{"kind":"done"}')
     assert result.ok and result.output == "done-secret"
     agent, = [s for s in telemetry[1].get_finished_spans() if s.name.startswith("invoke_agent")
               and s.attributes.get("logfire.span_type") == "span"]
+    command, = [s for s in telemetry[1].get_finished_spans() if s.attributes.get("tool.status") == "failed"]
+    assert command.attributes["process.exit.code"] == 2
+    assert ("error.message" in command.attributes) == bool(limit)
     attrs = dict(agent.attributes)
     assert "private reasoning" not in str(attrs) and "-secret" not in str(attrs)
     if limit:

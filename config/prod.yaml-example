@@ -19,6 +19,6 @@ email:
   allowlist: []
 
 logfire:
-  capture_chars: 100  # Excerpt length. Brave result URLs are captured in full. Use false to disable both.
+  capture_chars: 100  # Excerpt length. Brave and Tavily source URLs are captured in full. Use false to disable content capture.
   enabled: true
   environment: prod

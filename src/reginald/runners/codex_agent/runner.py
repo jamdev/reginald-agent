@@ -5,16 +5,43 @@ import json
 import os
 import signal
 import sys
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import copy_context
 from pathlib import Path
 
 from ...core.config import TaskConfig, ToolConfig
-from ...core.observability import agent_span, capture_chars, logger, set_run_usage
+from ...core.observability import agent_span, capture_chars, logger, set_run_usage, span
 from ...domain.models import DoctorCheck
 from ..base import RunnerResult, check_sdk
-from ..conversation import Conversation
+from ..conversation import BRAVE_WEB_SEARCH, Conversation
 from ..tool_spans import ToolSpans
 from .usage import update_usage
+
+
+@contextmanager
+def _turn_span(event, model, calls, conversation, result):
+    """The SDK reports one conversation turn, which can contain several model requests."""
+    with span("codex.turn", log_when_disabled=False, **{"gen_ai.request.model": model}) as turn:
+        calls.parent = copy_context()
+        if turn is not None:
+            if event.get("id"):
+                turn.set_attribute("codex.turn.id", event["id"])
+            if conversation.limit:
+                turn.set_attribute("gen_ai.input.messages", conversation.messages[:1])
+        try:
+            yield
+        except Exception as exc:
+            if turn is not None:
+                turn.set_attribute("error.message", str(exc) or type(exc).__name__)
+            raise
+        finally:
+            calls.close()
+            if turn is not None:
+                set_run_usage(turn, result)
+                if conversation.limit and result.output:
+                    turn.set_attribute("gen_ai.output.messages", [
+                        {"role": "assistant", "parts": [conversation.text(result.output)]},
+                    ])
 
 
 class CodexAgentRunner:
@@ -76,49 +103,53 @@ class CodexAgentRunner:
                 await process.stdin.drain()
                 process.stdin.close()
                 api_billing = False
-                async for line in process.stdout:
-                    event = json.loads(line)
-                    match event["kind"]:
-                        case "failed":
-                            raise RuntimeError(event["error"])
-                        case "auth":
-                            api_billing = event["mode"] == "apiKey"
-                        case "turn":
-                            result.num_turns = 1
-                            result.tool_calling_turns = 0
-                        case "usage":
-                            update_usage(result, event["total"], task.model, api_billing)
-                        case "item/started":
-                            result.tool_calling_turns = 1
-                            calls.start(event["id"], event["name"], turn=1, arguments=event.get("arguments"))
-                            if self.log_turns:
-                                logger.info("[%s] Codex tool: %s", task_name, event["name"])
-                        case "item/completed":
-                            urls = event.get("result_urls")
-                            calls.finish(event["id"], event["status"], arguments=event.get("arguments"),
-                                         result=event.get("result"), result_urls=urls)
-                            if conversation.limit:
-                                part = {"type": "tool_call", "id": event["id"], "name": event["name"]}
-                                if "arguments" in event:
-                                    part["arguments"] = event["arguments"]
-                                conversation.add("assistant", [part])
-                                if "result" in event:
-                                    response = {"type": "tool_call_response", "id": event["id"],
-                                                "name": event["name"], "result": event["result"]}
-                                    if urls:
-                                        response["result_urls"] = urls
-                                    conversation.add("user", [response])
-                        case "message":
-                            conversation.add("assistant", [event["part"]])
-                        case "output":
-                            result.output = event["text"]
-                            if conversation.limit:
-                                conversation.add("assistant", [conversation.text(result.output)])
-                        case "done":
-                            result.ok = True
-                status = await process.wait()
-                if status or not result.ok:
-                    raise RuntimeError(f"Codex worker exited with status {status} without a successful run")
+                with ExitStack() as turns:
+                    async for line in process.stdout:
+                        event = json.loads(line)
+                        match event["kind"]:
+                            case "failed":
+                                raise RuntimeError(event["error"])
+                            case "auth":
+                                api_billing = event["mode"] == "apiKey"
+                            case "turn":
+                                turns.enter_context(_turn_span(event, task.model, calls, conversation, result))
+                                result.num_turns = 1
+                                result.tool_calling_turns = 0
+                            case "usage":
+                                update_usage(result, event["total"], task.model, api_billing)
+                            case "item/started":
+                                result.tool_calling_turns = 1
+                                calls.start(event["id"], event["name"], turn=1, arguments=event.get("arguments"),
+                                            details=event.get("details"))
+                                if self.log_turns:
+                                    logger.info("[%s] Codex tool: %s", task_name, event["name"])
+                            case "item/completed":
+                                details = event.get("details", {})
+                                calls.finish(event["id"], event["status"], arguments=event.get("arguments"),
+                                             result=event.get("result"), details=details)
+                                if conversation.limit:
+                                    part = {"type": "tool_call", "id": event["id"], "name": event["name"]}
+                                    if "arguments" in event:
+                                        part["arguments"] = event["arguments"]
+                                    conversation.add("assistant", [part])
+                                    if "result" in event:
+                                        response = {"type": "tool_call_response", "id": event["id"],
+                                                    "name": event["name"], "result": event["result"]}
+                                        if event["name"].endswith(f"__{BRAVE_WEB_SEARCH}") and details.get("tool.result_urls"):
+                                            response["result_urls"] = details["tool.result_urls"]
+                                        conversation.add("user", [response])
+                            case "message":
+                                conversation.add("assistant", [event["part"]])
+                            case "output":
+                                result.output = event["text"]
+                                if conversation.limit:
+                                    conversation.add("assistant", [conversation.text(result.output)])
+                            case "done":
+                                result.ok = True
+                                turns.close()
+                    status = await process.wait()
+                    if status or not result.ok:
+                        raise RuntimeError(f"Codex worker exited with status {status} without a successful run")
         except TimeoutError as exc:
             raise RuntimeError(f"Codex exceeded timeout_seconds={task.timeout_seconds}") from exc
         finally:

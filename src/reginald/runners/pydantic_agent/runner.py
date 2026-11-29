@@ -43,6 +43,11 @@ class PydanticAgentRunner:
 
         async def _run() -> str:
             instrumentation = agent_instrumentation()
+            capture = None
+            if instrumentation:
+                from .instrumentation import CaptureToolCalls
+
+                capture = CaptureToolCalls(instrumentation)
             toolsets = []
             catalogs = {}
             mcp_operations = task.mcp_operations
@@ -50,7 +55,6 @@ class PydanticAgentRunner:
                 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
                 from pydantic_ai.mcp import MCPToolset
 
-                trace_call = instrumentation.trace_mcp_call if instrumentation and instrumentation.limit else None
                 for name, operations in mcp_operations.items():
                     cfg = tools[name]
                     if cfg.transport == "http":
@@ -59,14 +63,14 @@ class PydanticAgentRunner:
                         transport = StdioTransport(
                             command=cfg.command, args=cfg.args, env=cfg.resolved_env(),
                         )
-                    server = MCPToolset(transport, id=name, process_tool_call=trace_call)
+                    server = MCPToolset(transport, id=name)
                     catalogs[name] = server
                     if "*" not in operations:
                         server = server.filtered(lambda _ctx, tool, names=operations: tool.name in names)
                     toolsets.append(server.prefixed(name.replace("-", "_")))
 
             model = task.model
-            capabilities = []
+            capabilities = [capture] if capture else []
             native = [name for name in task.tools if not name.startswith("mcp__")]
             if native:
                 from pydantic import TypeAdapter
@@ -88,8 +92,12 @@ class PydanticAgentRunner:
             async with agent:
                 for name, server in catalogs.items():
                     prefix = f"mcp__{name}__"
+                    advertised = [tool.name for tool in await server.list_tools()]
                     validate_tool_grants(name, (prefix + op for op in mcp_operations[name]),
-                                         (prefix + tool.name for tool in await server.list_tools()))
+                                         (prefix + op for op in advertised))
+                    if capture:
+                        tool_prefix = name.replace("-", "_")
+                        capture.operations.update({f"{tool_prefix}_{op}": op for op in advertised})
                 result = await agent.run(
                     prompt,
                     usage=usage,

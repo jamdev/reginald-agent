@@ -7,7 +7,8 @@ from contextlib import ExitStack, closing
 from typing import TYPE_CHECKING
 
 from ...core.observability import logger, record_histogram, span
-from ..conversation import BRAVE_WEB_SEARCH, Conversation, brave_result_urls, excerpt
+from ..conversation import BRAVE_WEB_SEARCH, Conversation, excerpt
+from ..tool_details import error_excerpt, result_details
 from ..tool_spans import ToolSpans
 
 if TYPE_CHECKING:
@@ -118,10 +119,14 @@ def _message_parts(blocks, limit: int, tools: ToolSpans) -> list[dict]:
             urls = []
             if isinstance(block, ToolResultBlock):
                 name = tools.names_by_id.get(block.tool_use_id, "")
-                if limit and name.startswith("mcp__") and name.endswith(f"__{BRAVE_WEB_SEARCH}"):
-                    urls = brave_result_urls(block.content)
+                operation = name.rsplit("__", 1)[-1] if name.startswith("mcp__") else ""
+                if block.is_error and limit:
+                    content = error_excerpt(block.content, limit)
+                details = result_details(operation, block.content, limit, failed=bool(block.is_error))
+                if operation == BRAVE_WEB_SEARCH:
+                    urls = details.get("tool.result_urls", [])
                 tools.finish(block.tool_use_id, "failed" if block.is_error else "completed",
-                             result=content, result_urls=urls)
+                             result=content, details=details)
             if limit:
                 part = {"type": "tool_call_response", "id": block.tool_use_id, "result": content}
                 if urls:
