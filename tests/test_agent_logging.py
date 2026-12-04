@@ -290,3 +290,21 @@ def test_empty_string_counts_as_absent():
     # it as absent so the token, if set, is used instead.
     assert effective_credential({"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_OAUTH_TOKEN": "t"}) == \
         "CLAUDE_CODE_OAUTH_TOKEN"
+
+
+@pytest.mark.parametrize("signal", ["error_max_turns", "max_turns", "exception"])
+def test_claude_reports_turn_exhaustion(monkeypatch, caplog, signal):
+    async def query(prompt, options):
+        yield fake_conversation()[1]
+        if signal == "exception":
+            raise Exception("Claude Code returned an error result: error_max_turns")
+        yield ResultMessage(
+            subtype="error_max_turns" if signal == "error_max_turns" else "success",
+            terminal_reason=signal if signal == "max_turns" else None,
+            duration_ms=10, duration_api_ms=8, is_error=False, num_turns=1, session_id="s1",
+        )
+
+    monkeypatch.setattr("claude_agent_sdk.query", query)
+    result = run_and_capture(caplog, logging.INFO)
+    assert result.turn_limit_reached and not result.ok
+    assert result.output == "Thinking about it"

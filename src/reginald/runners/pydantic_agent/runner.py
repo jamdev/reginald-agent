@@ -31,6 +31,7 @@ class PydanticAgentRunner:
     ) -> RunnerResult:
         try:
             from pydantic_ai import Agent, capture_run_messages  # type: ignore
+            from pydantic_ai.exceptions import UsageLimitExceeded
             from pydantic_ai.messages import ModelResponse, NativeToolCallPart, ToolCallPart
             from pydantic_ai.usage import RunUsage, UsageLimits  # type: ignore
         except ImportError:
@@ -109,9 +110,15 @@ class PydanticAgentRunner:
         with capture_run_messages() as messages:
             try:
                 result = RunnerResult(ok=True, output=asyncio.run(_run()))
+            except UsageLimitExceeded as exc:
+                result = RunnerResult(
+                    ok=False, error=str(exc), turn_limit_reached="request_limit" in str(exc),
+                )
             except Exception as exc:  # noqa: BLE001 — runner boundary
                 result = RunnerResult(ok=False, error=f"{type(exc).__name__}: {exc}")
         responses = [message for message in messages if isinstance(message, ModelResponse)]
+        if result.turn_limit_reached:
+            result.output = next((r.text for r in reversed(responses) if r.text), "")
         if responses or result.ok:
             result.tool_calling_turns = sum(
                 any(isinstance(part, (ToolCallPart, NativeToolCallPart)) for part in response.parts)

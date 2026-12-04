@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, EmailStr, Field
 
-RunStatus = Literal["queued", "running", "success", "publish_failed", "failed"]
+RunStatus = Literal["queued", "running", "partial", "success", "publish_failed", "failed"]
 EventKind = Literal["brief_created", "brief_updated", "escalation", "digest", "report", "other"]
 SubscriberMode = Literal["selected", "all"]
 DigestFrequency = Literal["per-run", "daily", "weekly"]

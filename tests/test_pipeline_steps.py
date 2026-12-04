@@ -271,3 +271,112 @@ def test_quiet_queued_run_reports_completion_and_dry_run_is_silent(world, monkey
     assert logfire.info.call_args_list == [
         call("run.completed", task="action-edits", run_id=queued.id, status="success")
     ]
+
+
+def test_turn_limit_checkpoints_and_resumes_only_matching_work(world):
+    vault, config, sessions, topics, changes, steps = world
+    config.tasks["action-edits"].pre = []
+    config.tasks["action-edits"].post = []
+    runner = Mock()
+    runs = RunService(sessions, config, {"pydantic_agent": runner}, topics, changes, steps=steps)
+    initial = git(vault, "rev-parse", "HEAD")
+    draft = vault / "draft.md"
+
+    def pause(*args):
+        draft.write_text("first finding\n")
+        (vault / BRIEF).unlink()
+        return RunnerResult(ok=False, num_turns=3, cost_usd=0.03, turn_limit_reached=True)
+
+    runner.run.side_effect = pause
+    first = runs.execute("action-edits", topic=TOPIC)
+    assert first.status == "partial"
+    assert runs.show(first.id).error == first.error
+    assert first.num_turns == 3 and first.cost_usd == 0.03
+    assert git(vault, "rev-parse", "HEAD") == initial
+    assert git(vault, "status", "--porcelain") == ""
+    assert not draft.exists() and (vault / BRIEF).exists()
+
+    runner.run.side_effect = None
+    runner.run.return_value = RunnerResult(ok=True)
+    runs.execute("action-edits", topic=TOPIC, dry_run=True)
+    runs.execute("action-edits")
+    assert not draft.exists()
+    write(vault, "team.md", "human contribution")
+    git(vault, "add", "team.md")
+    git(vault, "commit", "-qm", "team update")
+
+    def resume(task_name, task, prompt, vault_path, tools):
+        assert "draft.md" in prompt and "turn limit" in prompt
+        assert draft.read_text() == "first finding\n"
+        assert not (vault / BRIEF).exists()
+        draft.write_text("finished\n")
+        return RunnerResult(ok=True)
+
+    runner.run.side_effect = resume
+    runs.request("action-edits", topic=TOPIC)
+    [completed] = runs.dispatch()
+    assert completed.status == "success"
+    assert git(vault, "show", "HEAD:draft.md") == "finished"
+    assert git(vault, "show", "HEAD:team.md") == "human contribution"
+    assert not git(vault, "for-each-ref", "refs/reginald/checkpoints")
+
+
+def test_clashing_checkpoint_preserves_contributor_edit(world):
+    vault, config, sessions, topics, changes, _ = world
+    config.tasks["action-edits"].pre = []
+    runner = Mock()
+    runs = RunService(sessions, config, {"pydantic_agent": runner}, topics, changes)
+
+    def pause(*args):
+        write(vault, BRIEF, "agent draft\n")
+        return RunnerResult(ok=False, turn_limit_reached=True)
+
+    runner.run.side_effect = pause
+    assert runs.execute("action-edits").status == "partial"
+    write(vault, BRIEF, "team edit\n")
+    git(vault, "add", BRIEF)
+    git(vault, "commit", "-qm", "contributor edit")
+    failed = runs.execute("action-edits")
+    assert failed.status == "failed" and "checkpoint" in failed.error
+    assert runner.run.call_count == 1
+    assert (vault / BRIEF).read_text() == "team edit\n"
+    assert git(vault, "status", "--porcelain") == ""
+    assert git(vault, "for-each-ref", "refs/reginald/checkpoints")
+
+
+def test_repeated_limits_and_failed_retry_keep_last_saved_progress(world):
+    vault, config, sessions, topics, changes, _ = world
+    task = config.tasks["action-edits"]
+    task.pre = []
+    task.post = []
+    runner = Mock()
+    runs = RunService(sessions, config, {"pydantic_agent": runner}, topics, changes)
+    runner.run.return_value = RunnerResult(ok=False, turn_limit_reached=True, output="Review source A.")
+    first = runs.execute("action-edits")
+    assert first.status == "partial"
+    draft = vault / "draft.md"
+    runner.run.return_value = RunnerResult(ok=False, turn_limit_reached=True)
+    assert runs.execute("action-edits").status == "partial"
+
+    def save_draft(task_name, task, prompt, vault_path, tools):
+        assert "Review source A." in prompt
+        draft.write_text("verified A")
+        return RunnerResult(ok=False, turn_limit_reached=True, output="Check B next.")
+
+    runner.run.side_effect = save_draft
+    assert runs.execute("action-edits").status == "partial"
+    assert not draft.exists()
+
+    def fail_retry(task_name, task, prompt, vault_path, tools):
+        assert "Check B next." in prompt
+        assert draft.read_text() == "verified A"
+        draft.write_text("tentative B")
+        return RunnerResult(ok=False, error="transport failed")
+
+    runner.run.side_effect = fail_retry
+    assert runs.execute("action-edits").status == "failed"
+    assert not draft.exists()
+    runner.run.side_effect = None
+    runner.run.return_value = RunnerResult(ok=True, num_turns=task.max_turns)
+    assert runs.execute("action-edits").status == "success"
+    assert draft.read_text() == "verified A"

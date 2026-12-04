@@ -54,7 +54,7 @@ class VaultGit:
         self.author_name = author_name
         self.author_email = author_email
 
-    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    def _git(self, *args: str, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess:
         # Identity is passed per-invocation rather than left to host config.
         # The service user has no ~/.gitconfig, so every commit would otherwise
         # fail with "Author identity unknown" — and configuring it during
@@ -70,6 +70,7 @@ class VaultGit:
             ],
             capture_output=True,
             text=True,
+            input=input_text,
             check=False,  # handled below, so failures raise GitError not CalledProcessError
         )
         if check and result.returncode != 0:
@@ -147,6 +148,31 @@ class VaultGit:
     def reset_hard(self, ref: str) -> None:
         self._git("reset", "--hard", ref)
         self._git("clean", "-fd")
+
+    def checkpoint(self, ref: str) -> str | None:
+        return self._git("for-each-ref", "--format=%(objectname)", ref).stdout.strip() or None
+
+    def save_checkpoint(self, ref: str, subject: str, note: str, previous: str | None) -> str:
+        """Protect the full Git-visible worktree before clearing it for the next task."""
+        self._git("add", "-A")
+        tree = self._git("write-tree").stdout.strip()
+        if previous and not note:
+            note = self._git("show", "-s", "--format=%b", previous).stdout.strip()
+        commit = self._git(
+            "commit-tree", tree, "-p", "HEAD", input_text=f"{subject}\n\n{note}\n",
+        ).stdout.strip()
+        self._git("update-ref", ref, commit)
+        self._git("read-tree", "--reset", "-u", "HEAD")
+        return commit
+
+    def restore_checkpoint(self, commit: str) -> str:
+        """Merge the checkpoint into today's vault, including edits made by pre-steps."""
+        self._git("add", "-A")
+        self._git("cherry-pick", "--no-commit", commit)
+        return self._git("show", "--format=%B", "--name-status", commit).stdout.strip()
+
+    def clear_checkpoint(self, ref: str, commit: str) -> None:
+        self._git("update-ref", "-d", ref, commit)
 
     def diff_name_status(self, pre: str, post: str) -> list[DiffEntry]:
         out = self._git("diff", "--name-status", "-M", f"{pre}..{post}").stdout

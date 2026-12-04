@@ -193,3 +193,28 @@ def test_pydantic_uses_native_tools_from_model_profile(monkeypatch, tmp_path):
         result = runner.run("search", task, "hello", tmp_path, {})
         assert not result.ok and name in result.error
     assert len(received) == 1
+
+
+def test_pydantic_reports_request_limit_with_partial_usage(monkeypatch, tmp_path):
+    sdk = pytest.importorskip("pydantic_ai")
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    def respond(messages, info):
+        return ModelResponse(parts=[TextPart("Found the source"), ToolCallPart("lookup", {})])
+
+    real_agent = sdk.Agent
+
+    def offline_agent(**kwargs):
+        kwargs["model"] = FunctionModel(respond)
+
+        def lookup() -> str:
+            return "source"
+
+        return real_agent(**kwargs, tools=[lookup])
+
+    monkeypatch.setattr(sdk, "Agent", offline_agent)
+    task = TaskConfig(title="Demo", runner="pydantic_agent", model="test", max_turns=1)
+    result = PydanticAgentRunner().run("demo", task, "Find the source", tmp_path, {})
+    assert result.turn_limit_reached and not result.ok
+    assert result.num_turns == 1 and result.output == "Found the source"

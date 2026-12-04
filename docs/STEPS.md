@@ -31,7 +31,7 @@ At startup, `AppContext` passes the name-to-function mapping from `build_steps()
 
 1. **Before the agent**, Reginald runs the `pre` list after the Git sync stage. It joins any manifest text the steps return and inserts it wherever the prompt uses `{{MANIFEST}}`.
 2. **Once all pre-steps finish**, Reginald calls the task's runner unless a step returned `skip_agent=True`. An `action-edits` run with an empty manifest therefore uses zero model turns.
-3. **After the agent succeeds or is skipped**, Reginald runs the `post` list before the optional Git commit, so repairs can land in the same commit as the agent's edits. A runner-reported failure bypasses the post-steps.
+3. **After the agent succeeds or is skipped**, Reginald runs the `post` list before the optional Git commit, so repairs can land in the same commit as the agent's edits. Reaching the turn limit saves a checkpoint and bypasses the post-steps. They run once the resumed agent succeeds. [Checkpoint recovery](USAGE.md#resuming-after-a-turn-limit)
 
 A task dry run skips both step lists and the agent. Every non-dry task run that reaches the end of the commit stage scans for new commits. The standalone `reginald vault identify-changes` command uses the same scan and cursor. Only the `action-edits` pre-step also prepares a manifest for the agent. [Run pipeline](USAGE.md#the-run-pipeline) · [Identifying vault changes](USAGE.md#identifying-vault-changes)
 

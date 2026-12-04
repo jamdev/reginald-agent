@@ -255,7 +255,8 @@ Do not "fix" these without asking:
   evented like any other commit. Editing on the host is an anti-pattern —
   contribute from your own clone — and `doctor` reports recent salvages for
   exactly that reason.
-- **A failed run resets the vault** to `pre_commit`. This is why salvage must
+- **A turn-limited run checkpoints vault edits** for the next invocation of the same task and topic. The host keeps the checkpoint outside the published branch. [Checkpoint recovery](docs/USAGE.md#resuming-after-a-turn-limit)
+- **Other runner failures reset the vault** to `pre_commit`. This is why salvage must
   happen first — otherwise `reset --hard` + `clean -fd` would destroy
   uncommitted work.
 - **The pull is fetch + rebase, never `--ff-only`.** With contributors pushing

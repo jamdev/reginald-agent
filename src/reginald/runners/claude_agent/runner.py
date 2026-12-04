@@ -192,6 +192,7 @@ class ClaudeAgentRunner:
         api_error_status = None
         assistant_error = None
         assistant_detail = ""
+        last_assistant_text = ""
         subtype = None
         started = time.monotonic()
 
@@ -200,7 +201,7 @@ class ClaudeAgentRunner:
                 await _read_messages(streams)
 
         async def _read_messages(streams: AsyncExitStack) -> None:
-            nonlocal api_error_status, assistant_error, assistant_detail, subtype
+            nonlocal api_error_status, assistant_error, assistant_detail, last_assistant_text, subtype
             turns = 0
             turn_numbers: dict[str, int] = {}
             tool_turns: set[int] = set()
@@ -256,6 +257,8 @@ class ClaudeAgentRunner:
                             content = excerpt(block.content, conversation.limit) if conversation.limit else None
                             calls.finish(block.tool_use_id, "failed" if failed else "completed", result=content)
                         elif isinstance(block, TextBlock):
+                            if main_response and block.text:
+                                last_assistant_text = block.text
                             logger.debug(
                                 "[%s] turn %d text: %s", task_name, turn, _truncate(block.text),
                                 extra={"conversation_excerpt": True},
@@ -290,8 +293,12 @@ class ClaudeAgentRunner:
                     if not message.is_error:
                         result.tool_calling_turns = len(tool_turns)
                     result.cost_usd, result.token_usage = result_usage(message)
+                    result.turn_limit_reached = (
+                        message.subtype == "error_max_turns"
+                        or getattr(message, "terminal_reason", None) == "max_turns"
+                    )
                     result.output = message.result or ""
-                    result.ok = not message.is_error
+                    result.ok = not (message.is_error or result.turn_limit_reached)
                     api_error_status = getattr(message, "api_error_status", None)
                     subtype = message.subtype
                     result.error = None
@@ -321,10 +328,16 @@ class ClaudeAgentRunner:
             except Exception as exc:  # noqa: BLE001 — runner boundary
                 result.ok = False
                 failure = exc
+                if str(exc) == "Claude Code returned an error result: error_max_turns":
+                    result.turn_limit_reached = True
             finally:
                 calls.close()
                 calls.set_definitions(agent)
-            if not result.ok:
+            if result.turn_limit_reached:
+                result.output = last_assistant_text or result.output
+                result.error = f"Claude reached the configured limit of {task.max_turns} turns"
+                logger.warning("[%s] %s", task_name, result.error)
+            elif not result.ok:
                 result.error = humanize_agent_error(
                     failure, list(stderr_tail), api_error_status,
                     result_detail=result.error or assistant_detail,

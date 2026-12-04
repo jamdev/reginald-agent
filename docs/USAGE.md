@@ -78,7 +78,7 @@ What `reginald task run <task>` does, in order. Source: `src/reginald/services/r
 6. **Run the `pre` steps** (from the task's `pre:` config). For `action-edits` these are `identify-changes` (walk what arrived, build the `{{MANIFEST}}` of pending callout items) and `escalations-sync`. A dry run skips the pre-steps. If a pre-step reports **no work**, the remaining steps still run and the task uses zero model turns.
 7. **Resolve and render the prompt** (see [Tasks and prompts](#tasks-and-prompts)), substituting `{{MANIFEST}}`. With `--dry-run`, stop here.
 8. **Invoke the configured runner** (unless skipped). The task selects its runner, model, tools and work limit. [Runner configuration](RUNNERS.md)
-9. **On failure: `git reset --hard` back to `pre_commit`.** A failed run leaves no partial edits in the vault. Status becomes `failed`.
+9. **Handle an interrupted task.** If the runner reports that it exhausted its turn limit, Reginald saves progress and records `partial`. Other runner failures restore the working tree to `pre_commit` and record `failed`. Both paths skip the post-steps.
 10. **Run the `post` steps** before the commit so their repairs land alongside the agent's edits. [Registered steps and task configuration](STEPS.md#registered-steps)
 11. **Commit and push** (`git.commit_per_run`, `git.push`). Push is rebase-and-retry-once against a contributor race; a final failure is a warning, and the next run carries the commits.
 12. **Identify changes.** Reginald records attributed content events for everything the run (and any pull) brought in. A `Reginald-Run` trailer in each task commit identifies its run and starting commit, including after a rebase. Reginald applies the run's topic filter to that commit. Contributor commits follow their own topic routing. The scan then **publishes the site** when it finds new commits and publishing is enabled. A publish failure sets status `publish_failed`.
@@ -91,10 +91,24 @@ What `reginald task run <task>` does, in order. Source: `src/reginald/services/r
 | `queued` | Requested via `task add-to-queue`, awaiting `task process-queue`. |
 | `running` | In progress (or crashed mid-run — see [Runbook](#runbook)). |
 | `success` | Completed; site published if the vault changed. |
+| `partial` | Turn limit reached. The host holds a checkpoint for the same task and topic. |
 | `publish_failed` | Agent worked and changes were committed, but `ob publish` failed. |
-| `failed` | Runner failed; vault was reset to `pre_commit`. |
+| `failed` | The run encountered an error. The stored run record contains the diagnosis. |
 
-Note that `success` and `publish_failed` both count as "the task ran" for the purposes of `PREV_RUN_DATE`; `failed` does not.
+Only `success` and `publish_failed` advance `PREV_RUN_DATE`.
+
+### Resuming after a turn limit
+
+When Claude exhausts its SDK turns or Pydantic AI exhausts its model requests, Reginald saves the vault edits, including new Git-visible files and deletions, in a local Git ref. The journal and run record identify the checkpoint. The task command exits with status 1 so the timer operator can see the incomplete run. The shared branch stays available to other tasks and contributors, and unfinished briefs stay out of the site and subscriber emails.
+
+The next invocation for the same task and topic restores the edits after its pre-steps and before calling the model. An unscoped task resumes its own unscoped checkpoint. The agent gets a fresh prompt with the previous run ID, changed paths and the latest available assistant text. Each attempt uses its configured turn limit and budget checks. Dry runs and runs skipped for lack of work leave the checkpoint pending. If another contributor's edits conflict with the checkpoint, the run stops before calling the agent and keeps the checkpoint for inspection.
+
+On the host, these commands show recent outcomes and the pending checkpoints in the vault clone. The host clears the pending ref after the resumed task reaches its usual commit stage.
+
+```bash
+sudo reginald task run-history
+sudo reginald vault git for-each-ref --format='%(objectname:short) %(subject)' refs/reginald/checkpoints/
+```
 
 ---
 

@@ -3,7 +3,7 @@
 execute(): lock -> salvage -> rebase-sync -> record run -> pre steps ->
 render prompt -> runner (unless skipped) -> post steps -> commit/push ->
 identify changes (events + publish) -> finalise run row.
-A failed agent run resets the vault to the pre-run commit.
+Turn-limited runs checkpoint their work. Other runner failures restore the pre-run commit.
 
 Task YAML selects pre and post steps by name. core.context.build_steps()
 binds those names to service methods when the application starts.
@@ -12,6 +12,7 @@ binds those names to service methods when the application starts.
 from __future__ import annotations
 
 import calendar
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -20,7 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ..core.config import Config
-from ..core.git import RUN_TRAILER, RebaseConflictError, VaultGit
+from ..core.git import RUN_TRAILER, GitError, RebaseConflictError, VaultGit
 from ..core.locking import run_lock
 from ..core.observability import logger, record_run_completion, record_run_usage, span
 from ..core.prompts import render_prompt, resolve_prompt
@@ -181,6 +182,9 @@ class RunService:
             run.pre_commit = pre_commit
             session.flush()
             run_id = run.id
+            # Task names can include characters forbidden in Git refs.
+            task_key = hashlib.sha256(task_name.encode()).hexdigest()
+            checkpoint_ref = f"refs/reginald/checkpoints/{task_key}/{run.topic_id or 'all'}"
 
         # 3. pre steps (skipped on dry-run: steps write to the DB)
         step_ctx = StepContext(run_id=run_id)
@@ -213,10 +217,25 @@ class RunService:
 
         # 5. agent — unless the pre steps found no work (skip-empty: the
         # scheduled run on a quiet day must not spend money)
+        checkpoint = None
         if skip_agent:
             logger.info("skipping agent for %s: pre steps report no work", task_name)
             result = RunnerResult(ok=True, num_turns=0, cost_usd=0.0)
         else:
+            checkpoint = self._git.checkpoint(checkpoint_ref)
+            if checkpoint:
+                try:
+                    handoff = self._git.restore_checkpoint(checkpoint)
+                except GitError as exc:
+                    self._git.reset_hard(pre_commit)
+                    detail = f"Could not restore checkpoint {checkpoint}. Saved work retained. {exc}"
+                    logger.error("%s", detail)
+                    return self._finalise(run_id, "failed", error=detail)
+                logger.info("Resuming %s from checkpoint %s", task_name, checkpoint)
+                prompt += (
+                    "\n\nA previous run reached its turn limit. Its vault edits have been restored. "
+                    "Review the saved work below and continue the unfinished task.\n" + handoff
+                )
             runner = self._runners[task.runner]
             tool_cfgs = {
                 name: config.tools[name].for_vault(config.vault_path) for name in task.mcp_operations
@@ -225,6 +244,24 @@ class RunService:
             with span("run.agent", run_id=run_id, **labels) as agent_run:
                 result = runner.run(task_name, task, prompt, config.vault_path, tool_cfgs)
                 record_run_usage(agent_run, result, labels)
+
+        if result.turn_limit_reached:
+            # A private ref keeps unfinished work out of other tasks and the publishing cursor.
+            message = f"Run #{run_id} of {task_name} reached its turn limit on {date.today()}"  # noqa: DTZ011
+            note = result.output[-4000:].replace("\0", "").strip()
+            try:
+                saved = self._git.save_checkpoint(checkpoint_ref, message, note, checkpoint)
+            except GitError as exc:
+                detail = f"Turn limit reached but checkpointing failed. Inspect the host vault. {exc}"
+                logger.error("Run #%s (%s): %s", run_id, task_name, detail)
+                return self._finalise(
+                    run_id, "failed", num_turns=result.num_turns, cost_usd=result.cost_usd, error=detail,
+                )
+            detail = f"Turn limit reached. Saved checkpoint {saved} for the next matching run."
+            logger.warning("Run #%s (%s): %s", run_id, task_name, detail)
+            return self._finalise(
+                run_id, "partial", num_turns=result.num_turns, cost_usd=result.cost_usd, error=detail,
+            )
 
         if not result.ok:
             logger.error("run failed, resetting vault to %s", pre_commit)
@@ -255,6 +292,9 @@ class RunService:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("git push failed (will push on next run): %s", exc)
                 post_commit = self._git.head()
+
+        if checkpoint:
+            self._git.clear_checkpoint(checkpoint_ref, checkpoint)
 
         # 8. Identify changes: events (attributed, incl. anything pulled at the start)
         # + site publish. The cursor makes this idempotent; on failure the

@@ -224,7 +224,7 @@ def task_run(
     record = ctx.runs.execute(task, topic=topic, dry_run=dry_run)
     emit(record, f"run #{record.id} {record.task}: {record.status}"
          + (f" (cost ${record.cost_usd:.2f})" if record.cost_usd else ""))
-    if record.status in ("failed",):
+    if record.status in ("failed", "partial"):
         raise typer.Exit(1)
 
 

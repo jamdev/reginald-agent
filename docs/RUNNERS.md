@@ -14,6 +14,8 @@ Reginald validates these fields after merging the task definition and environmen
 | `pydantic_agent` | Pydantic AI with the selected model’s native tools and MCP operations | `max_turns` limits model requests (default 60) |
 | `codex_agent` | Local Codex app-server with a fresh thread rooted at the vault | One Codex turn with a required positive `timeout_seconds` |
 
+Claude and Pydantic AI report turn-limit exhaustion as a partial run. Reginald saves its vault edits for the next invocation. [Checkpoint recovery](USAGE.md#resuming-after-a-turn-limit)
+
 Each example below is the body of a task definition in `config/tasks.d/`. The filename supplies its task key. Point `prompt_file` at a task note in the vault, or use the default prompt resolution. Reginald renders the prompt, runs the selected adapter, then commits file changes according to its Git settings. A final text answer alone creates no vault change or email. [Task and prompt configuration](USAGE.md#tasks-and-prompts)
 
 ## Checking runner credentials

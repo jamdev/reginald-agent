@@ -42,6 +42,7 @@ class RunnerResult:
     # OpenTelemetry usage suffixes. Cache reads and writes are subsets of input_tokens.
     token_usage: dict[str, int] = field(default_factory=dict)
     tool_calling_turns: int | None = None
+    turn_limit_reached: bool = False
 
 
 @runtime_checkable

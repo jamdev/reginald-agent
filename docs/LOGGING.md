@@ -173,7 +173,7 @@ sudo reginald task run-history
 
 In **Alerts → New alert → Custom query**, create the following alerts and attach your notification channel to each. [Logfire alerts](https://pydantic.dev/docs/logfire/observe/alerts/)
 
-**Failed tasks.** Check every five minutes with a five-minute lookback and notify when the query has any results. Each row identifies a failed run.
+**Incomplete tasks.** Check every five minutes with a five-minute lookback and notify when the query has any results. A `partial` row means the task reached its turn limit. The journal warning and the stored run record give the checkpoint commit. [Resuming after a turn limit](USAGE.md#resuming-after-a-turn-limit)
 
 ```sql
 SELECT start_timestamp, attributes->>'task' AS task,
@@ -181,7 +181,7 @@ SELECT start_timestamp, attributes->>'task' AS task,
 FROM records
 WHERE service_name = 'reginald' AND deployment_environment = 'prod'
   AND span_name = 'run.completed'
-  AND attributes->>'status' IN ('failed', 'publish_failed')
+  AND attributes->>'status' IN ('failed', 'partial', 'publish_failed')
 ```
 
 **Missed task.** Create one absence alert per enabled task. Check the live schedule and timezone first. Allow time for timer jitter, the shared run lock and normal execution.
